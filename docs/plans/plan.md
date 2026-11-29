@@ -11,7 +11,7 @@
 | 0 | Baseline | ✅ выполнено |
 | 1 | TestBase и воспроизводимость | ✅ выполнено |
 | 2 | Ещё два теста | ✅ выполнено |
-| 3 | Page Object | ⏳ не начата |
+| 3 | Page Object | ✅ выполнено |
 | 4 | Allure-отчёты | ⏳ не начата |
 | 5 | GitHub Actions | ⏳ не начата |
 | 6 | Telegram-уведомления | ⏳ не начата |
@@ -459,3 +459,138 @@ BUILD SUCCESSFUL
 - Весь набор проходит в headless — **выполнено** (`tests=3, failures=0`).
 - Сценарии проверены в реальном UI до написания кода, без `sleep` и без
   привязки к числу/порядку результатов — **выполнено**.
+
+---
+
+## Фаза 3 — Page Object
+
+Статус: **выполнено** (сценарии вынесены в Page Object, все 3 теста зелёные,
+локаторы и assertions не изменились по сравнению с коммитом до рефакторинга `8fe99c3`).
+
+Цель фазы: читаемые сценарии и изолированные локаторы — стиль согласован до
+реализации, локаторы/assertions/порядок проверок не меняются.
+
+## Согласованный стиль
+
+- **Fluent API**: методы страниц возвращают ту страницу, на которой оказался тест
+  (`SearchPage.open()` → `SearchPage`, `searchFor()` → `SearchResultsPage`,
+  `openRepository()` → `RepositoryPage`); `should…`-методы возвращают `this`.
+- Проверки — **только в `should…`-методах** страниц; в тестах нет прямых
+  `shouldHave`/`shouldBe` по элементам.
+- Локаторы — `private final SelenideElement`-поля внутри страниц.
+- Имена action-методов — действия пользователя (`open`, `searchFor`,
+  `openRepository`), имена проверок — `shouldHaveResult`, `shouldBeEmpty`,
+  `shouldHaveName`, `shouldHaveCanonicalUrl`.
+- Компоненты не выделялись: реально повторяющихся блоков между страницами нет.
+
+## Что сделано
+
+Новая структура (package `pages` + package `tests`):
+
+```
+src/test/java/
+├── pages/
+│   ├── SearchPage.java
+│   ├── SearchResultsPage.java
+│   └── RepositoryPage.java
+└── tests/
+    ├── TestBase.java
+    └── SearchTests.java
+```
+
+- `pages.SearchPage`: `private final SelenideElement searchInput = $("[aria-label='Search GitHub']")`;
+  `open()` → `open("/search")`, `searchFor(String query)` → `setValue(query).pressEnter()` и
+  возврат `new SearchResultsPage()`.
+- `pages.SearchResultsPage`: `resultsList = $("[data-testid='results-list']")`,
+  `emptyStateTitle = $("h3")`; `shouldHaveResult(text)` → `resultsList.shouldHave(text)`,
+  `shouldBeEmpty()` → `emptyStateTitle.shouldHave(text("Your search did not match any repositories"))`,
+  `openRepository(href)` → клик по `resultsList.$("a[href='"+href+"']")` с `shouldBe(visible)`
+  и возврат `new RepositoryPage()`.
+- `pages.RepositoryPage`: `repoNameLink = $("[data-testid='repo-name-link']")`,
+  `ogUrlMeta = $("meta[property='og:url']")`; `shouldHaveName(name)` и
+  `shouldHaveCanonicalUrl(url)` — проверки `text` и `attribute("content", …)`.
+- `tests.TestBase` — перенесён из default package без изменения логики
+  (настройка Selenide из `-D` + `closeWebDriver()`).
+- `tests.SearchTests` — перенесён в package `tests`, сценарии читаются как цепочки:
+  ```java
+  new SearchPage().open().searchFor("qa.guru").shouldHaveResult("QA.GURU");
+
+  new SearchPage().open()
+          .searchFor("github/gitignore")
+          .openRepository("/github/gitignore")
+          .shouldHaveName("gitignore")
+          .shouldHaveCanonicalUrl("https://github.com/github/gitignore");
+
+  new SearchPage().open().searchFor("stars:<0").shouldBeEmpty();
+  ```
+- Старые файлы `src/test/java/SearchTests.java` и `src/test/java/TestBase.java`
+  удалены (проверено: `REMOVED OK`), чтобы не было дублей классов.
+
+## Команды и фактический результат
+
+Все прогоны через wrapper (PowerShell), статус подтверждён по XML-отчёту
+`build/test-results/test/TEST-tests.SearchTests.xml`.
+
+### Весь набор с defaults
+```
+.\gradlew.bat test --console=plain --rerun-tasks
+```
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-11-29T17:52:38" hostname="ANN-PC" time="6.623">
+  <testcase name="searchWithImpossibleStarsFilterShowsEmptyStateTest()" classname="tests.SearchTests" time="2.151"/>
+  <testcase name="successfulSearchTest()" classname="tests.SearchTests" time="1.794"/>
+  <testcase name="searchAndOpenRepositoryTest()" classname="tests.SearchTests" time="2.677"/>
+</testsuite>
+```
+Итог: **3 теста, 0 skipped, 0 failures, 0 errors**.
+
+### Весь набор в headless
+```
+.\gradlew.bat test --console=plain --rerun-tasks "-Dheadless=true"
+```
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-11-29T17:49:56" hostname="ANN-PC" time="6.307">
+```
+Итог: **3 теста, 0 failures, 0 errors**.
+
+### Каждый тест отдельно
+```
+.\gradlew.bat test --tests "tests.SearchTests.successfulSearchTest" --console=plain --rerun-tasks
+<testsuite name="tests.SearchTests" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-11-29T17:50:46" time="1.715">
+
+.\gradlew.bat test --tests "tests.SearchTests.searchAndOpenRepositoryTest" --console=plain --rerun-tasks
+<testsuite name="tests.SearchTests" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-11-29T17:51:17" time="2.982">
+
+.\gradlew.bat test --tests "tests.SearchTests.searchWithImpossibleStarsFilterShowsEmptyStateTest" --console=plain --rerun-tasks
+<testsuite name="tests.SearchTests" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-11-29T17:51:38" time="1.936">
+```
+Все три теста проходят и по отдельности (`tests=1, failures=0`).
+
+### Сверка с коммитом до рефакторинга
+```
+git show 8fe99c3:src/test/java/SearchTests.java
+```
+Локаторы (`[aria-label='Search GitHub']`, `[data-testid='results-list']`,
+`a[href='/github/gitignore']`, `[data-testid='repo-name-link']`,
+`meta[property='og:url']`, `h3`), assertions (`text("QA.GURU")`,
+`text("gitignore")`, `attribute("content", …)`, `text("Your search did not match any repositories")`)
+и порядок проверок перенесены без изменений.
+
+## Ограничения и риски
+
+- Остаются внешние зависимости от github.com (нестабильность, HTTP 429) — как в фазе 2.
+- `RepositoryPage` добавлен сверх обязательного минимума (согласовано): он изолирует
+  локаторы третьего сценария, чтобы тест не содержал сырых `$()`.
+- Раннер/JVM-параметры не менялись; `-D` по-прежнему пробрасываются только явно
+  из `build.gradle`.
+- CDP mismatch (Chrome 158 vs devtools ≤ v153) и отсутствие SLF4J-провайдера
+  остаются, на эти тесты не влияют.
+
+## Критерий фазы 3
+
+- Все три теста зелёные — **выполнено** (`tests=3, failures=0` с defaults и в headless).
+- Семантика идентична коммиту до рефакторинга (`8fe99c3`) — **выполнено**
+  (локаторы/assertions/порядок не изменились).
+- Стиль Page Object согласован до реализации — **выполнено**.
