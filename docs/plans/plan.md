@@ -10,7 +10,7 @@
 |---|---|---|
 | 0 | Baseline | ✅ выполнено |
 | 1 | TestBase и воспроизводимость | ✅ выполнено |
-| 2 | Ещё два теста | ⏳ не начата |
+| 2 | Ещё два теста | ✅ выполнено |
 | 3 | Page Object | ⏳ не начата |
 | 4 | Allure-отчёты | ⏳ не начата |
 | 5 | GitHub Actions | ⏳ не начата |
@@ -298,3 +298,164 @@ BUILD SUCCESSFUL — failures=0 errors=0
 - Передача параметров подтверждена внутри тестовой JVM — **выполнено**.
 - Браузер закрыт и после успеха, и после контролируемого падения
   (assertion возвращён) — **выполнено**.
+
+---
+
+## Фаза 2 — Ещё два теста
+
+Статус: **выполнено** (добавлены два независимых детерминированных
+сценария, проверены в реальном UI; итого 3 теста зелёные с defaults и в headless).
+
+Цель фазы: независимые детерминированные сценарии — без привязки к числу
+результатов, порядку выдачи и изменяемым данным; только ожидания Selenide,
+без `sleep`. Сценарии проверены в реальном UI до написания кода.
+
+## Выбранные сценарии
+
+1. **Позитивный — поиск с переходом в конкретный репозиторий**
+   - Поиск `github/gitignore`, переход по ссылке `a[href='/github/gitignore']`
+     в результатах, проверка страницы репозитория.
+   - Не привязан к порядку/количеству результатов: клик по ссылке с точным
+     `href`, а не «по позиции в списке».
+2. **Empty state — запрос `stars:<0`**
+   - Логически невозможный фильтр (число звёзд < 0) даёт пустую выдачу.
+   - Семантика запроса проверена в реальном UI: GitHub показывает
+     `0 results` и заголовок «Your search did not match any repositories».
+
+## Проверка в реальном UI (до кода)
+
+Оба сценария проверены временным исследовательским (spike) тестом в Chrome;
+наблюдения (URL, заголовки, ссылки, тексты, `data-testid`) фиксировались
+в `build/spike-observations.txt`. После проверки spike-тест удалён.
+
+### Позитивный сценарий — наблюдения
+- URL выдачи: `https://github.com/search?q=github%2Fgitignore&type=repositories`
+  (`title=Repository search results · GitHub`).
+- В результатах присутствует ссылка `a[href='/github/gitignore']`
+  (текст `github/gitignore`), `exists=true`, `visible=true`.
+- После клика: URL `https://github.com/github/gitignore`,
+  заголовок `GitHub - github/gitignore: A collection of useful .gitignore templates`,
+  есть `[data-testid='repo-name-link']` (текст `gitignore`) и
+  `meta[property='og:url']` с `content=https://github.com/github/gitignore`.
+
+### Empty state — наблюдения
+- URL выдачи: `https://github.com/search?q=stars%3A%3C0&type=repositories`.
+- `[data-testid='results-list']` **отсутствует** (`ElementNotFound`).
+- Показано `0 results` и заголовок `h3` = «Your search did not match any repositories».
+- У блока пустого состояния нет стабильного `data-testid`; CSS-классы
+  хешированы (`headerContent__3QkdHr` и т.п.) — использовать их нельзя,
+  поэтому локатор для проверки — `h3` с текстом пустого состояния.
+
+## Что сделано
+
+Добавлены два теста в `src/test/java/SearchTests.java` (стиль сохранён:
+`extends TestBase`, Selenide-условия, без `sleep`, без привязки к числу/порядку
+результатов). Исходный `successfulSearchTest()` не изменён.
+
+```java
+@Test
+void searchAndOpenRepositoryTest() {
+    open("/search");
+    $("[aria-label='Search GitHub']").setValue("github/gitignore").pressEnter();
+    $("[data-testid='results-list'] a[href='/github/gitignore']")
+            .shouldBe(visible)
+            .click();
+    $("[data-testid='repo-name-link']").shouldHave(text("gitignore"));
+    $("meta[property='og:url']").shouldHave(
+            attribute("content", "https://github.com/github/gitignore"));
+}
+
+@Test
+void searchWithImpossibleStarsFilterShowsEmptyStateTest() {
+    open("/search");
+    $("[aria-label='Search GitHub']").setValue("stars:<0").pressEnter();
+    $("h3").shouldHave(text("Your search did not match any repositories"));
+}
+```
+
+Особенности выбора локаторов:
+- Позитивный тест сверяет и видимый заголовок репозитория
+  (`[data-testid='repo-name-link']` → `gitignore`), и точный URL через
+  `meta[og:url]` — это устойчивее, чем проверка `title`/`h1`, и не зависит
+  от порядка результатов поиска.
+- Empty state проверяется по тексту `h3`, т.к. список результатов на странице
+  отсутствует, а стабильного `data-testid` у блока нет.
+
+## Команды и фактический результат
+
+Все прогоны через wrapper, пустой `build/test-results` перед каждым запуском
+не требуется (`--rerun-tasks`). Статус подтверждён по XML-отчёту
+`build/test-results/test/TEST-SearchTests.xml`.
+
+### Позитивный тест отдельно
+```
+gradlew.bat test --tests "SearchTests.searchAndOpenRepositoryTest" --console=plain --rerun-tasks
+```
+```xml
+<testsuite name="SearchTests" tests="1" skipped="0" failures="0" errors="0" ...>
+  <testcase name="searchAndOpenRepositoryTest()" classname="SearchTests" time="3.142"/>
+</testsuite>
+```
+
+### Empty-state тест отдельно
+```
+gradlew.bat test --tests "SearchTests.searchWithImpossibleStarsFilterShowsEmptyStateTest" --console=plain --rerun-tasks
+```
+```xml
+<testsuite name="SearchTests" tests="1" skipped="0" failures="0" errors="0" ...>
+  <testcase name="searchWithImpossibleStarsFilterShowsEmptyStateTest()" classname="SearchTests" time="1.976"/>
+</testsuite>
+```
+
+### Весь набор с defaults
+```
+gradlew.bat test --console=plain --rerun-tasks
+```
+```xml
+<testsuite name="SearchTests" tests="3" skipped="0" failures="0" errors="0" ...>
+  <testcase name="searchWithImpossibleStarsFilterShowsEmptyStateTest()" classname="SearchTests" time="1.765"/>
+  <testcase name="successfulSearchTest()" classname="SearchTests" time="1.443"/>
+  <testcase name="searchAndOpenRepositoryTest()" classname="SearchTests" time="2.028"/>
+</testsuite>
+```
+Итог: **3 теста, 0 skipped, 0 failures, 0 errors**.
+
+### Весь набор в headless
+```
+gradlew.bat test --console=plain --rerun-tasks "-Dheadless=true"
+BUILD SUCCESSFUL
+```
+```xml
+<testsuite name="SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-11-29T16:56:36" ...>
+  <testcase name="searchWithImpossibleStarsFilterShowsEmptyStateTest()" classname="SearchTests" time="1.7"/>
+  <testcase name="successfulSearchTest()" classname="SearchTests" time="1.431"/>
+  <testcase name="searchAndOpenRepositoryTest()" classname="SearchTests" time="2.02"/>
+</testsuite>
+```
+`-Dheadless=true` доехал в тестовую JVM (прогон без видимого окна), все 3 теста зелёные.
+
+## Ограничения и риски
+
+- **Внешняя зависимость от github.com**: все тесты ходят в реальный сайт.
+  Серия быстрых прогонов провоцирует GitHub HTTP 429 — это внешний фактор,
+  не повод для ретраев. При 429 нужно выждать и зафиксировать факт.
+- **Empty state опирается на текст UI** («Your search did not match any
+  repositories») и семантику `stars:<0`. При изменении формулировки/парсинга
+  запроса на стороне GitHub тест потребует обновления локатора. Стабильного
+  `data-testid` у блока пустого состояния нет.
+- **Позитивный тест зависит от наличия репозитория `github/gitignore`** —
+  это широко известный стабильный публичный репозиторий, но это внешние данные.
+- **CDP mismatch (Chrome 158 vs devtools ≤ v153)** и **отсутствие
+  SLF4J-провайдера** остаются (как в фазах 0–1), на эти тесты не влияют.
+- Временный spike-тест и файлы наблюдений (`build/spike-observations.txt`,
+  `build/last-*-output.txt`) — вне git (`build/` в `.gitignore`), в набор
+  тестов не входят.
+
+## Критерий фазы 2
+
+- Каждый тест проходит отдельно — **выполнено** (`tests=1, failures=0` для обоих).
+- Весь набор проходит с defaults — **выполнено** (`tests=3, failures=0`).
+- Весь набор проходит в headless — **выполнено** (`tests=3, failures=0`).
+- Сценарии проверены в реальном UI до написания кода, без `sleep` и без
+  привязки к числу/порядку результатов — **выполнено**.
