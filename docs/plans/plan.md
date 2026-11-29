@@ -956,6 +956,36 @@ Java/браузера/драйвера/CLI отчёта, закреплённы�
 - Отделение ошибки компиляции от падения тестов подтверждено: «0 тестов» не
   считается успехом, отчёт не генерируется, job — failure.
 
+### Публикация отчёта в GitHub Pages (реальные запуски)
+- Включён Pages (`build_type=workflow`), URL:
+  **https://nch11.github.io/getting-started-java/**.
+- Первый деплой упал: `Branch "dev_phases" is not allowed to deploy to
+  github-pages due to environment protection rules` — у environment
+  `github-pages` была включена политика `custom_branch_policies` без
+  разрешённых веток.
+- Исправлено без завязки на имена веток: добавлена branch policy с паттерном
+  `*` (все ветки), политика `master` удалена. Осталась ровно одна политика `*`:
+  `deployment-branch-policies: [{ "name": "*", "type": "branch" }]`
+  (API: `POST .../environments/github-pages/deployment-branch-policies
+  -f name="*" -f type="branch"`).
+- Замечание по API: `protected_branches=false` + `custom_branch_policies=false`
+  GitHub отклоняет (422, «cannot have the same value»); корректный способ
+  «разрешить всё» — `custom_branch_policies=true` с паттерном `*`.
+- Промежуточные запуски падали только на шаге `Deploy to GitHub Pages` с
+  транзиентными инфра-ошибками GitHub (`No artifacts named "github-pages"…
+  `, `Fetching artifact metadata failed…`, дубль артефакта после `run rerun`).
+  Это не ошибка конфигурации: `Upload Pages artifact` завершался успешно
+  (artifact `github-pages` ~1.13 MB), githubstatus.com показывал
+  «All Systems Operational». Дубль артефакта возникает из-за `rerun` —
+  деплой нужно перезапускать **новым run**, а не rerun.
+- Успешный запуск: **46310858659** (`workflow_dispatch`), статус **✓ success**:
+  - `UI tests (Selenide + Allure)` ✓ 1m29s;
+  - `Deploy Allure report to Pages` ✓ 22s;
+  - deployment environment `github-pages`, ref `dev_phases`.
+- Проверка опубликованного отчёта (фактическая):
+  `curl https://nch11.github.io/getting-started-java/` → **HTTP 200**,
+  `<title>UI Tests</title>`, присутствует `meta name="allure-report-uuid"`.
+
 ### Очистка
 - Временные ветки `ci-failure-check`, `ci-build-error-check` удалены локально
   и на `origin`. Рабочая ветка — только `dev_phases`; assertion восстановлен,
@@ -981,6 +1011,15 @@ Java/браузера/драйвера/CLI отчёта, закреплённы�
 - **Артефакт chromedriver** в `$HOME/.cache/selenium` может отсутствовать в шаге
   диагностики (Selenium Manager кэширует иначе) — версия Chrome фиксируется,
   версия драйвера видна в логах Selenium при необходимости.
+- **Деплой в Pages — «побеждает последний push»**: ссылка всегда показывает
+  отчёт последнего деплоя в любой ветке. Параллельные деплои исключены
+  `concurrency: { group: pages, cancel-in-progress: false }`.
+- **Транзиентные сбои Pages/Actions** возможны (`artifact metadata failed`,
+  `No artifacts named github-pages`); лечится **новым запуском** workflow,
+  а не `rerun` (rerun создаёт дубль артефакта `github-pages`).
+- **Права**: `pages: write` и `id-token: write` выданы только job-у
+  `deploy-report`; на уровне workflow — `contents: read`. Деплой исключён для
+  `pull_request` (код из fork-PR не публикуется).
 
 ## Критерий фазы 5
 
@@ -994,3 +1033,8 @@ Java/браузера/драйвера/CLI отчёта, закреплённы�
 - Временные ветки удалены после проверки — **выполнено**.
 - Actions закреплены по SHA, permissions минимальные, секретов нет —
   **выполнено**.
+- Allure-отчёт публикуется в GitHub Pages и доступен по постоянной ссылке
+  **https://nch11.github.io/getting-started-java/** — **выполнено**
+  (run 46310858659 success, HTTP 200, отчёт с `allure-report-uuid`).
+- Деплой не завязан на имя ветки (политика `*`, условие по событию) и
+  работает для `master` и новых веток — **выполнено**.
