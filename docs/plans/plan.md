@@ -13,7 +13,7 @@
 | 2 | Ещё два теста | ✅ выполнено |
 | 3 | Page Object | ✅ выполнено |
 | 4 | Allure-отчёты | ✅ выполнено |
-| 5 | GitHub Actions | ⏳ не начата |
+| 5 | GitHub Actions | ✅ выполнено |
 | 6 | Telegram-уведомления | ⏳ не начата |
 | 7 | Jenkins Pipeline | ⏳ не начата |
 | 8 | Финал — mini-review | ⏳ не начат |
@@ -802,3 +802,195 @@ Report successfully generated to build\allure-report
 - Старые результаты не смешиваются с новым прогоном (очистка `allure-results`) —
   **выполнено** (ровно 3 файла результата после прогона).
 - Финальный прогон зелёный — **выполнено** (`tests=3, failures=0, errors=0`).
+
+---
+
+## Фаза 5 — GitHub Actions
+
+Статус: **выполнено** (реальный CI на hosted runner: success зелёный;
+контролируемое падение и ошибка сборки дают корректные статусы и артефакты;
+временные ветки удалены).
+
+Цель фазы: воспроизводимый CI на hosted runner без Selenoid — явная подготовка
+Java/браузера/драйвера/CLI отчёта, закреплённые Actions, сохранение диагностики
+при падении, отделение ошибки компиляции от падения тестов.
+
+## Согласованные решения (до реализации)
+
+- **Способ аутентификации:** установлен GitHub CLI 2.106.0 (`winget`),
+  вход `gh auth login` (аккаунт `NCh11`, scopes `repo`, `workflow`),
+  `gh auth setup-git` — push по HTTPS.
+- **Push только в `dev_phases`** (рабочая ветка); временные проверочные ветки
+  создавались и удалялись после проверки.
+- **Workflow:** `.github/workflows/ui-tests.yml`.
+- **События (без привязки к именам веток):** `workflow_dispatch` (inputs),
+  `push` в **любую ветку**, `pull_request` в **любую ветку**
+  (без `pull_request_target`). Нигде нет хардкода конкретной ветки —
+  решение работает и для `dev_phases`, и для `master`, и для новых веток.
+- **Артефакты vs Pages:** изначально был выбран вариант «только артефакты».
+  Затем по требованию заказчика переделано на **публикацию отчёта в GitHub
+  Pages** — постоянная ссылка на актуальный отчёт
+  (`https://nch11.github.io/getting-started-java/`) для удобного просмотра.
+  Артефакты (JUnit XML, Allure results, готовый отчёт) сохранены как
+  диагностика.
+- **Pages:** включён через API (`build_type=workflow`, source = GitHub Actions),
+  репозиторий public. Права `pages: write`, `id-token: write` выданы
+  **только** job-у `deploy-report`, на уровне workflow — `contents: read`.
+- **Переопределяемые параметры:** `baseUrl`, `browser`, `browserSize`,
+  `headless`, `chromeArgs` — inputs с defaults, для push/PR те же значения.
+- **Runner:** `ubuntu-24.04` (закреплён, не `-latest`). `permissions: contents: read`.
+
+## Что сделано
+
+### `build.gradle` / `TestBase`
+- В список пробрасываемых в тестовую JVM `-D` добавлен `chromeArgs`:
+  ```groovy
+  ["baseUrl", "browser", "browserSize", "headless", "chromeArgs"].each { key -> ... }
+  ```
+- В `TestBase` (при наличии `chromeArgs`) аргументы применяются через
+  `ChromeOptions` + `Configuration.browserCapabilities`; несколько аргументов
+  разделяются запятой/точкой с запятой. Локально параметр не задаётся.
+
+### `.github/workflows/ui-tests.yml`
+- Триггеры (без привязки к именам веток): `workflow_dispatch` (5 inputs),
+  `push` в **любую ветку**, `pull_request` в **любую ветку**.
+- `permissions: contents: read` (минимальные; секретов нет).
+- Шаги:
+  - `Checkout` — `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2, закреплён по SHA);
+  - `Set up JDK 21 (Temurin)` — `actions/setup-java@b36c23c0d998641eff861008f374ee103c25ac73`
+    (v4.4.0) с `cache: gradle`;
+  - `Install Google Chrome (stable)` — **явная** установка из официального
+    репозитория Google (`google-chrome-stable`), версия печатается в лог;
+  - `Install Allure CLI 2.46.2` — `npm install -g allure-commandline@2.46.2`
+    (версия закреплена, не `latest`);
+  - `Run UI tests` — `./gradlew test --no-daemon --rerun-tasks` с явными `-D`
+    (без ретраев и `continue-on-error`);
+  - `Show browser/driver versions` (`if: always()`) — диагностика CDP/драйвера;
+  - `Upload JUnit XML`, `Upload Allure results` (`if: always()`) —
+    `actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b` (v4.5.0);
+  - `Generate Allure report` (`if: always()`, `id: report`) — генерирует отчёт
+    **только** при наличии `build/allure-results/*-result.json`; результат
+    пишется в `outputs.generated` (`true`/`false`). Иначе сообщает
+    «No Allure result files found… report is NOT generated»;
+  - `Upload Allure report (artifact)` — только при `steps.report.outputs.generated == 'true'`,
+    иначе шаг `skipped`;
+  - `outputs.report_generated` job-а `ui-tests` — передаётся в job деплоя.
+
+### Публикация отчёта в GitHub Pages (job `deploy-report`)
+- Деплой **не завязан на имя ветки**: отчёт публикуется на **любой** push
+  (включая `master` и новые ветки) и на ручной dispatch. Это осознанное
+  решение — после пуша ветки в `master` и при работе с новыми ветками
+  цепочка продолжает работать без правок.
+- Отдельный job `deploy-report` (`needs: ui-tests`) с условием:
+  `always() && needs.ui-tests.outputs.report_generated == 'true'
+  && github.event_name != 'pull_request'`.
+  - деплой **не** выполняется для `pull_request` — только защита от публикации
+    кода из fork-PR (ограничение по событию, **не** по имени ветки);
+  - деплой **не** выполняется, если отчёт не собран (ошибка сборки/нет результатов);
+  - деплой выполняется даже при падении тестов, если отчёт собран
+    (актуальный отчёт с падениями доступен по ссылке).
+  - ссылка на опубликованный отчёт всегда указывает на **последний** деплой
+    (последний push/ручной запуск в любой ветке).
+- `permissions` job-а: `pages: write`, `id-token: write`, `contents: read`.
+- `environment: github-pages` (url берётся из `steps.deployment.outputs.page_url`).
+- `concurrency: { group: pages, cancel-in-progress: false }` — деплои не идут
+  параллельно.
+- Шаги (Actions закреплены по SHA):
+  - `actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093` (v4.3.0) —
+    скачивает `allure-report` в `./_site`;
+  - `actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b` (v5.0.0);
+  - `actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa` (v3.0.1);
+  - `actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e` (v4.0.5).
+
+#### Ссылка на отчёт
+- Публичный URL: **https://nch11.github.io/getting-started-java/** —
+  всегда показывает отчёт последнего деплоя (последний push/ручной dispatch
+  в **любой** ветке). Для `pull_request` деплой не выполняется, ссылка
+  остаётся на последнем успешном деплое.
+
+### `gradlew` — права исполнения
+- `gradlew` был закоммичен с режимом `100644` → в Linux CI `Permission denied`.
+- Исправлено: `git update-index --chmod=+x gradlew` → режим `100755`.
+
+## Команды и фактический результат (реальный GitHub CI)
+
+Репозиторий: `NCh11/getting-started-java`, ветка `dev_phases`.
+
+### Зелёный прогон (push)
+- Run: **46306547868** — статус **✓ success** (job 1m28s).
+- Версии в CI из логов: JDK **21.0.13** (Temurin), **Google Chrome 158.0.8127.88**,
+  **Allure CLI 2.46.2**.
+- Артефакты созданы: `junit-xml` (2133 B), `allure-results` (3335 B),
+  `allure-report` (1146418 B).
+- JUnit XML из артефакта:
+  ```xml
+  <testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+             timestamp="2026-11-29T20:28:06" hostname="ip-10-0-130-0" time="8.925">
+    <testcase name="searchWithImpossibleStarsFilterShowsEmptyStateTest()" .../>
+    <testcase name="successfulSearchTest()" .../>
+    <testcase name="searchAndOpenRepositoryTest()" .../>
+  </testsuite>
+  ```
+  Итог: **tests=3, failures=0, errors=0** — зелёный.
+
+### Контролируемое падение (workflow_dispatch на временной ветке)
+- Временно сломан assertion (`shouldHaveResult("THIS_MUST_NOT_EXIST_123")`).
+- Run: **46307164722** — статус **X failure** (job 1m38s, `Run UI tests` exit 1).
+- Артефакты сохранены несмотря на падение: `junit-xml`, `allure-results`,
+  `allure-report`.
+- JUnit XML: `tests=3 skipped=0 failures=1 errors=0`, `<failure
+  type="com.codeborne.selenide.ex.ElementShould">` с фактическим текстом выдачи,
+  `Screenshot` и `Page source` во вложениях.
+- Allure results: `successfulSearchTest() => failed`, остальные `passed`.
+- `allure-report` summary: `{"failed":1,"passed":2,"total":3}`.
+- Job остался **failure** (падение не маскируется).
+
+### Ошибка сборки (workflow_dispatch на временной ветке)
+- Временно добавлен вызов несуществующего метода → ошибка компиляции.
+- Run: **46307564612** — статус **X failure** (`Run UI tests` exit 1,
+  `error: cannot find symbol`).
+- Артефакты JUnit/Allure **не найдены** (`No files were found…`),
+  `Generate Allure report` вывел «No Allure result files found (compilation
+  error or tests did not run); report is NOT generated», `Upload Allure report`
+  — **skipped**.
+- Отделение ошибки компиляции от падения тестов подтверждено: «0 тестов» не
+  считается успехом, отчёт не генерируется, job — failure.
+
+### Очистка
+- Временные ветки `ci-failure-check`, `ci-build-error-check` удалены локально
+  и на `origin`. Рабочая ветка — только `dev_phases`; assertion восстановлен,
+  временный тест удалён (`working tree clean`).
+
+## Ограничения и риски
+
+- **`--no-sandbox`** передаётся только в CI (`-DchromeArgs=--no-sandbox`) —
+  осознанный компромисс для hosted runner (sandbox в контейнере). Локально
+  параметр не задаётся. Риск: снижение изоляции браузера в CI, приемлемо для
+  тестового прогона.
+- **Версия Chrome в CI не закреплена** (ставится `google-chrome-stable`):
+  обновление может изменить поведение. Драйвер подбирает Selenium Manager;
+  шаг `Show browser/driver versions` фиксирует фактическую версию в логах.
+- **CDP mismatch** между Chrome 158 и devtools в Selenium 4.49.0 (≤ v153)
+  унаследован из фаз 0–4; на тесты не влияет, контролируется по логам.
+- **Внешняя зависимость от github.com** (нестабильность, HTTP 429) — прогоны
+  идут в реальный сайт; ретраи не используются.
+- **Node.js 20 deprecation** в аннотациях GitHub — Actions закреплены по SHA,
+  это предупреждение платформы, не ошибка.
+- **Кэш Gradle** в CI может отвечать 400 (наблюдалось) — не влияет на результат,
+  кэш пересобирается; не маскирует падения.
+- **Артефакт chromedriver** в `$HOME/.cache/selenium` может отсутствовать в шаге
+  диагностики (Selenium Manager кэширует иначе) — версия Chrome фиксируется,
+  версия драйвера видна в логах Selenium при необходимости.
+
+## Критерий фазы 5
+
+- Реальный запуск в GitHub — **success** — **выполнено** (run 46306547868,
+  tests=3, failures=0, все артефакты).
+- Контролируемое падение показывает правильный статус и артефакты —
+  **выполнено** (run 46307164722 failure, JUnit failures=1, Allure failed=1,
+  отчёт собран).
+- Ошибка сборки показывает правильный статус и отсутствие отчёта —
+  **выполнено** (run 46307564612 failure, результатов нет, отчёт не генерируется).
+- Временные ветки удалены после проверки — **выполнено**.
+- Actions закреплены по SHA, permissions минимальные, секретов нет —
+  **выполнено**.
