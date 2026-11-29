@@ -12,7 +12,7 @@
 | 1 | TestBase и воспроизводимость | ✅ выполнено |
 | 2 | Ещё два теста | ✅ выполнено |
 | 3 | Page Object | ✅ выполнено |
-| 4 | Allure-отчёты | ⏳ не начата |
+| 4 | Allure-отчёты | ✅ выполнено |
 | 5 | GitHub Actions | ⏳ не начата |
 | 6 | Telegram-уведомления | ⏳ не начата |
 | 7 | Jenkins Pipeline | ⏳ не начата |
@@ -594,3 +594,211 @@ git show 8fe99c3:src/test/java/SearchTests.java
 - Семантика идентична коммиту до рефакторинга (`8fe99c3`) — **выполнено**
   (локаторы/assertions/порядок не изменились).
 - Стиль Page Object согласован до реализации — **выполнено**.
+
+---
+
+## Фаза 4 — Allure-отчёты
+
+Статус: **выполнено** (отчёт собирается, 3 теста со шагами `@Step`; контролируемое
+падение показывает причину, failed step и вложения; результаты очищаются перед
+прогоном; финальный прогон зелёный).
+
+Цель фазы: понятный отчёт с диагностикой падений. Разделить два слоя —
+JVM-адаптеры (пишут результаты) и CLI-генератор (собирает HTML), проверить
+совместимость адаптера с реальными версиями JUnit 6 и Selenide, обеспечить
+шаги и вложения при падении.
+
+## Согласованные решения (до реализации)
+
+- **Генератор:** Allure Report 2 CLI, уже установленный локально.
+  `allure --version` → **2.46.2**. Не переходили на npm-пакет `allure` 3.x:
+  установленный CLI совместим с форматом результатов адаптера 3.1.1, не требует
+  установки нового инструмента и даёт одинаковое поведение локально и в пайплайне
+  (одна и та же команда генерации).
+- **Адаптер:** `io.qameta.allure:allure-jupiter:3.1.1` (совместим с JUnit 6),
+  ветка `2.35.6` отклонена — по POM завязана на JUnit Jupiter 5.10.3.
+- **Интеграция Selenide:** `io.qameta.allure:allure-selenide:3.1.1`.
+- **Шаги:** `@io.qameta.allure.Step` с runtime-weaving через
+  `-javaagent:aspectjweaver` (`org.aspectj:aspectjweaver:1.9.27`).
+- **Вложения при падении:** `AllureSelenide` (`screenshots(true)`,
+  `savePageSource(true)`).
+- **Логи:** `org.slf4j:slf4j-simple:2.0.20` — убирает «No SLF4J providers»
+  из фаз 0–1.
+
+## Проверка совместимости (по фактическим POM с Maven Central, не по памяти)
+
+- `allure-junit-platform:2.35.6` (через `allure-jupiter:2.35.6`) зависит от
+  `junit-jupiter-api:5.10.3` и `junit-platform-launcher:1.10.3` — несовместимо
+  с JUnit 6.1.3 проекта.
+- `allure-junit-platform:3.1.1` (через `allure-jupiter:3.1.1`) зависит от
+  `junit-jupiter-api:6.1.0` и `junit-platform-launcher:6.1.0` — совместимо
+  с JUnit 6.1.3.
+- `allure-selenide:3.1.1` не тянет Selenide как compile-зависимость — использует
+  Selenide проекта (7.18.2) через listener.
+- `allure-model:3.1.1` содержит `TestResult`, `TestResultContainer`, `Attachment`,
+  `StepResult` — результаты пишутся в legacy-формат Allure 2, который читает
+  Report 2 CLI 2.46.2.
+
+`allure-jupiter` в актуальном репозитории — именно `allure-jupiter`
+(артефакта `allure-junit5` для новых версий нет).
+
+## Что сделано
+
+### `build.gradle`
+- Добавлены тестовые зависимости:
+  ```groovy
+  testImplementation(
+          "com.codeborne:selenide:7.18.2",
+          "org.junit.jupiter:junit-jupiter:6.1.3",
+          "io.qameta.allure:allure-jupiter:3.1.1",
+          "io.qameta.allure:allure-selenide:3.1.1")
+  testRuntimeOnly "org.slf4j:slf4j-simple:2.0.20"
+  ```
+- Отдельная конфигурация для AspectJ-агента (jar резолвится явно, без поиска
+  по имени файла):
+  ```groovy
+  configurations {
+      allureAspectjweaver
+  }
+  dependencies {
+      allureAspectjweaver "org.aspectj:aspectjweaver:1.9.27"
+  }
+  ```
+- В блоке `test {}`:
+  - каталог результатов: `systemProperty "allure.results.directory",
+    layout.buildDirectory.dir("allure-results").get().asFile.absolutePath`;
+  - агент для `@Step`: `jvmArgs "-javaagent:${configurations.allureAspectjweaver.asPath}"`;
+  - очистка перед прогоном:
+    ```groovy
+    doFirst {
+        delete layout.buildDirectory.dir("allure-results").get().asFile
+    }
+    ```
+- Проброс `-D` (`baseUrl`, `browser`, `browserSize`, `headless`) не изменён.
+
+### `src/test/java/tests/TestBase.java`
+- Подключён listener Allure в `@BeforeAll static`:
+  ```java
+  SelenideLogger.addListener("AllureSelenide",
+          new AllureSelenide().screenshots(true).savePageSource(true));
+  ```
+- Lifecycle Selenide (`@BeforeEach` настройка, `@AfterEach closeWebDriver()`)
+  не изменён.
+
+### Page Object — шаги `@Step`
+На action- и should-методах проставлен `@io.qameta.allure.Step` с именами
+действий пользователя:
+- `SearchPage`: `@Step("Открыть страницу поиска GitHub") open()`,
+  `@Step("Найти запрос: {query}") searchFor(query)`.
+- `SearchResultsPage`: `@Step("Проверить, что в результатах есть: {expectedText}")`,
+  `@Step("Проверить пустое состояние выдачи")`,
+  `@Step("Открыть репозиторий: {href}")`.
+- `RepositoryPage`: `@Step("Проверить название репозитория: {name}")`,
+  `@Step("Проверить канонический URL: {url}")`.
+- Локаторы, assertions и порядок проверок не изменились (фаза 3 сохранена).
+
+### `.gitignore`
+- Добавлены `allure-results/`, `allure-report/`, `.idea/`, `*.iml`
+  (в дополнение к `.gradle/`, `build/`).
+
+## Команды и фактический результат
+
+Все прогоны через wrapper; результаты — в `build/allure-results`,
+отчёт — через установленный CLI.
+
+### Прогон тестов
+```
+.\gradlew.bat test --console=plain --rerun-tasks
+```
+XML-отчёт `build/test-results/test/TEST-tests.SearchTests.xml`:
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-11-29T18:44:20" hostname="ANN-PC" time="7.278">
+  <testcase name="searchWithImpossibleStarsFilterShowsEmptyStateTest()" classname="tests.SearchTests" time="2.785"/>
+  <testcase name="successfulSearchTest()" classname="tests.SearchTests" time="1.685"/>
+  <testcase name="searchAndOpenRepositoryTest()" classname="tests.SearchTests" time="2.736"/>
+</testsuite>
+```
+Итог: **3 теста, 0 skipped, 0 failures, 0 errors**. `SLF4J: No providers` больше
+не выводится (провайдер `slf4j-simple` подключён).
+
+### Наличие результатов Allure и шагов
+- В `build/allure-results` — **3** файла `*-result.json` (по одному на тест).
+- В `result.json` теста присутствуют шаги `@Step`, например для empty-state:
+  `Открыть страницу поиска GitHub` → `Найти запрос: stars:<0`
+  (`parameters: query=stars:<0`) → `Проверить пустое состояние выдачи`,
+  внутри — шаги Selenide (`$("[aria-label='Search GitHub']") set value(...)`,
+  `press enter()`, `should have(text ...)`). Значит, runtime-weaving
+  `@Step` через `-javaagent:aspectjweaver` работает.
+
+### Генерация отчёта
+```
+cmd.exe /c "allure generate build/allure-results -c -o build/allure-report --name GettingStartedJava"
+Report successfully generated to build\allure-report
+```
+Сводка `build/allure-report/widgets/summary.json`:
+```json
+{"reportName":"GettingStartedJava","statistic":{"failed":0,"broken":0,
+ "skipped":0,"passed":3,"unknown":0,"total":3}}
+```
+Отчёт открыт в браузере через `allure open build/allure-report` (локальный
+сервер; `file://` не грузит виджеты из-за CORS) — просмотрены 3 теста и шаги.
+
+### Контролируемое падение
+- Временно сломан assertion в `successfulSearchTest`:
+  `shouldHaveResult("THIS_MUST_NOT_EXIST_123")`.
+- Прогон одного теста, затем:
+  ```
+  cmd.exe /c "allure generate build/allure-results -c -o build/allure-report-fail --name FailRun"
+  ```
+  Сводка: `{"failed":1,"broken":0,"skipped":0,"passed":0,"total":1}`.
+- В `result.json` зафиксированы:
+  - `statusDetails.message` с причиной (ожидался текст
+    `THIS_MUST_NOT_EXIST_123`, фактическое содержимое списка результатов);
+  - **failed step** `Проверить, что в результатах есть: ...` со статусом `failed`;
+  - вложения (`attachments`):
+    `{"name":"Screenshot","type":"image/png",...}`,
+    `{"name":"Page source","type":"text/html",...}`.
+- Assertion восстановлен в исходный (`QA.GURU`).
+
+### Очистка результатов
+- После финального прогона в `build/allure-results` ровно **3** файла
+  `*-result.json` (а не накопленные от предыдущих прогонов) — очистка в
+  `test.doFirst` работает.
+
+### Финальный прогон
+```
+.\gradlew.bat test --console=plain --rerun-tasks
+```
+`build/test-results/test/TEST-tests.SearchTests.xml`: **tests=3 failures=0 errors=0**;
+в `build/allure-results` — 3 результата.
+
+## Ограничения и риски
+
+- **Генератор — Report 2 CLI 2.46.2**, а адаптер — ветка 3.1.1. Это рабочая
+  связка (адаптер 3.x пишет результаты в формате Allure 2), но версии слоёв
+  разные и это нужно держать в голове: не «обновлять» генератор и адаптер
+  произвольным образом.
+- **`@Step` без агента молча не работает.** Агент подключается через
+  `-javaagent:aspectjweaver` из отдельной конфигурации `allureAspectjweaver`;
+  если шаги исчезли из отчёта — проверять в первую очередь подключение агента.
+- **Вложения при падении** (`screenshot` + `page source`) пишутся через
+  `AllureSelenide`; при отключении listener диагностика падений деградирует.
+- **Внешняя зависимость от github.com** (нестабильность, HTTP 429) — как
+  в фазах 2–3.
+- **CDP mismatch (Chrome 158 vs devtools в Selenium 4.49.0 ≤ v153)** остаётся,
+  на тесты и отчёт не влияет.
+- **Открытие отчёта — через локальный сервер** (`allure open`); открытие
+  `index.html` по `file://` не отображает виджеты (CORS).
+- `node`/`npm` в окружении есть (v24.18.0), но npm-пакет `allure` 3.x
+  сознательно не использовался — выбран установленный Report 2 CLI.
+
+## Критерий фазы 4
+
+- Отчёт сгенерирован и открыт в браузере — **выполнено**: 3 теста, шаги видны
+  (`@Step`, weaving через aspectjweaver).
+- Контролируемое падение показывает причину, failed step и вложения
+  (screenshot + page source) — **выполнено**; assertion восстановлен.
+- Старые результаты не смешиваются с новым прогоном (очистка `allure-results`) —
+  **выполнено** (ровно 3 файла результата после прогона).
+- Финальный прогон зелёный — **выполнено** (`tests=3, failures=0, errors=0`).
