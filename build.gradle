@@ -40,7 +40,8 @@ test {
 
     // Явно пробрасываем только параметры запуска тестов из -D в тестовую JVM.
     // Не передаём все системные свойства без разбора.
-    ["baseUrl", "browser", "browserSize", "headless"].each { key ->
+    // chromeArgs — CI-специфичные аргументы браузера (например, --no-sandbox на hosted runner).
+    ["baseUrl", "browser", "browserSize", "headless", "chromeArgs"].each { key ->
         def value = System.getProperty(key)
         if (value != null) {
             systemProperty key, value

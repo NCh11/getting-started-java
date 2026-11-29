@@ -1,0 +1,138 @@
+name: UI Tests
+
+# События запуска:
+# - workflow_dispatch: ручной запуск с переопределяемыми параметрами;
+# - push в dev_phases (гарантирует регистрацию workflow в GitHub);
+# - pull_request в dev_phases (pull_request_target НЕ используется).
+on:
+  workflow_dispatch:
+    inputs:
+      baseUrl:
+        description: 'Base URL for UI tests'
+        required: false
+        default: 'https://github.com'
+      browser:
+        description: 'Browser (chrome/firefox)'
+        required: false
+        default: 'chrome'
+      browserSize:
+        description: 'Browser window size (e.g. 1366x768)'
+        required: false
+        default: '1366x768'
+      headless:
+        description: 'Headless mode (true/false)'
+        required: false
+        default: 'true'
+      chromeArgs:
+        description: 'Chrome arguments (CI-specific, comma-separated)'
+        required: false
+        default: '--no-sandbox'
+  push:
+    branches: [ dev_phases ]
+  pull_request:
+    branches: [ dev_phases ]
+
+# Минимальные permissions: только чтение репозитория. Секретов здесь нет.
+permissions:
+  contents: read
+
+jobs:
+  ui-tests:
+    name: UI tests (Selenide + Allure)
+    runs-on: ubuntu-24.04
+
+    # Значения по умолчанию для push/PR: inputs пусты, срабатывают fallback-и.
+    env:
+      BASE_URL: ${{ inputs.baseUrl || 'https://github.com' }}
+      BROWSER: ${{ inputs.browser || 'chrome' }}
+      BROWSER_SIZE: ${{ inputs.browserSize || '1366x768' }}
+      HEADLESS: ${{ inputs.headless || 'true' }}
+      CHROME_ARGS: ${{ inputs.chromeArgs || '--no-sandbox' }}
+
+    steps:
+      # Actions закреплены по SHA (проверено через git ls-remote для тега).
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@b36c23c0d998641eff861008f374ee103c25ac73 # v4.4.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      # Явная установка браузера: не предполагаем, что нужный Chrome уже есть.
+      # Драйвер (chromedriver) подбирает Selenium Manager под фактическую версию Chrome.
+      - name: Install Google Chrome (stable)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg ca-certificates
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
+            | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
+          google-chrome --version
+
+      # CLI-генератор отчёта — отдельный слой от JVM-адаптеров. Версия закреплена (не latest).
+      - name: Install Allure CLI 2.46.2
+        run: |
+          npm install -g allure-commandline@2.46.2
+          allure --version
+
+      - name: Run UI tests
+        run: |
+          ./gradlew test --no-daemon --console=plain --rerun-tasks \
+            "-DbaseUrl=${BASE_URL}" \
+            "-Dbrowser=${BROWSER}" \
+            "-DbrowserSize=${BROWSER_SIZE}" \
+            "-Dheadless=${HEADLESS}" \
+            "-DchromeArgs=${CHROME_ARGS}"
+
+      # Диагностика для CDP/version mismatch: версии браузера и драйвера.
+      - name: Show browser/driver versions
+        if: always()
+        run: |
+          google-chrome --version || true
+          CHROMEDRIVER=$(find "$HOME/.cache/selenium" -name chromedriver 2>/dev/null | head -n1)
+          if [ -n "$CHROMEDRIVER" ]; then "$CHROMEDRIVER" --version; else echo "chromedriver not found in Selenium cache"; fi
+
+      # Артефакты создаём всегда (if: always()), даже при падении тестов.
+      - name: Upload JUnit XML
+        if: always()
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: junit-xml
+          path: build/test-results
+          if-no-files-found: warn
+
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: allure-results
+          path: build/allure-results
+          if-no-files-found: warn
+
+      # Отчёт генерируем ТОЛЬКО если есть результаты тестов.
+      # Нет результатов (ошибка компиляции/тесты не запускались) => не генерируем
+      # и явно не считаем успехом. Job при этом уже failure из-за шага тестов.
+      - name: Generate Allure report
+        if: always()
+        run: |
+          if ls build/allure-results/*-result.json >/dev/null 2>&1; then
+            allure generate build/allure-results -c -o build/allure-report --name "UI Tests"
+            echo "REPORT_GENERATED=true" >> "$GITHUB_ENV"
+          else
+            echo "No Allure result files found (compilation error or tests did not run); report is NOT generated."
+            echo "REPORT_GENERATED=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload Allure report
+        if: always() && env.REPORT_GENERATED == 'true'
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: allure-report
+          path: build/allure-report
+          if-no-files-found: warn
