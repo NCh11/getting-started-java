@@ -6,6 +6,12 @@ repositories {
     mavenCentral()
 }
 
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
 dependencies {
     testImplementation(
             "com.codeborne:selenide:7.18.2",
@@ -19,4 +25,13 @@ tasks.withType(JavaCompile) {
 
 test {
     useJUnitPlatform()
+
+    // Явно пробрасываем только параметры запуска тестов из -D в тестовую JVM.
+    // Не передаём все системные свойства без разбора.
+    ["baseUrl", "browser", "browserSize", "headless"].each { key ->
+        def value = System.getProperty(key)
+        if (value != null) {
+            systemProperty key, value
+        }
+    }
 }

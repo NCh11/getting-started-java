@@ -9,7 +9,7 @@
 | Фаза | Название | Статус |
 |---|---|---|
 | 0 | Baseline | ✅ выполнено |
-| 1 | TestBase и воспроизводимость | ⏳ не начата |
+| 1 | TestBase и воспроизводимость | ✅ выполнено |
 | 2 | Ещё два теста | ⏳ не начата |
 | 3 | Page Object | ⏳ не начата |
 | 4 | Allure-отчёты | ⏳ не начата |
@@ -143,3 +143,158 @@ WARNING: Unable to find CDP implementation matching 158
 
 Есть задокументированный baseline с реальным результатом запуска — **выполнено**:
 тест `successfulSearchTest` прошёл (XML-отчёт подтверждает `failures=0 errors=0`).
+
+---
+
+## Фаза 1 — TestBase и воспроизводимость
+
+Статус: **выполнено** (воспроизводимый запуск через wrapper, toolchain 21,
+TestBase с параметрами; проверки defaults / `-D` / закрытия браузера пройдены).
+
+Цель фазы: одинаковый запуск на любой машине — зафиксировать Gradle и Java,
+вынести настройку Selenide в `TestBase`, параметризовать запуск через `-D`.
+
+## Что сделано
+
+### Gradle Wrapper
+- Сгенерирован штатной командой из локального дистрибутива Gradle 8.10.2:
+  `gradle wrapper --gradle-version 8.10.2 --distribution-type bin`.
+- Появились: `gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`,
+  `gradle/wrapper/gradle-wrapper.properties`.
+- В `gradle-wrapper.properties` добавлен `distributionSha256Sum` —
+  **официальный** SHA-256 дистрибутива `gradle-8.10.2-bin.zip`:
+
+  ```
+  distributionSha256Sum=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26
+  ```
+
+  Значение получено из официального источника
+  `https://services.gradle.org/distributions/gradle-8.10.2-bin.zip.sha256`,
+  не по памяти модели.
+
+### Java toolchain 21
+- В `build.gradle` добавлен блок:
+  ```groovy
+  java {
+      toolchain {
+          languageVersion = JavaLanguageVersion.of(21)
+      }
+  }
+  ```
+- На машине был только JDK 17, поэтому в новый `settings.gradle` подключён
+  Foojay resolver convention:
+  ```groovy
+  plugins {
+      id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+  }
+  rootProject.name = 'getting-started-java'
+  ```
+- При первом запуске Gradle автоматически скачал JDK 21 (Temurin) в
+  `~/.gradle/jdks`. `gradlew -q javaToolchains` подтверждает наличие:
+  - Eclipse Temurin JDK 17.0.15+6 (language 17);
+  - **Eclipse Temurin JDK 21.0.13.1+2-LTS (language 21)** — используется toolchain.
+- Факт запуска теста именно на 21 подтверждён печатью
+  `System.getProperty("java.version")` изнутри теста: `21.0.13.1`.
+
+### TestBase
+- Создан `src/test/java/TestBase.java` (в корне, без package — синхронно с
+  текущим расположением теста):
+  - `@BeforeEach`: чтение системных свойств в `Configuration`:
+    - `Configuration.baseUrl = System.getProperty("baseUrl", "https://github.com")`
+    - `Configuration.browser = System.getProperty("browser", "chrome")`
+    - `Configuration.browserSize = System.getProperty("browserSize", "1366x768")`
+    - `Configuration.headless = Boolean.parseBoolean(System.getProperty("headless", "false"))`
+  - `@AfterEach`: `Selenide.closeWebDriver()`.
+- `SearchTests` теперь `extends TestBase`.
+- Тест переведён на относительный URL: `open("/search")` вместо
+  захардкоженного `open("https://github.com/search")`, чтобы параметр
+  `baseUrl` реально влиял на запуск.
+
+### Проброс `-D` из Gradle в тестовую JVM
+- В блоке `test {}` пробрасываются **только** параметры запуска
+  (`baseUrl`, `browser`, `browserSize`, `headless`) через `systemProperty`:
+  ```groovy
+  test {
+      useJUnitPlatform()
+      ["baseUrl", "browser", "browserSize", "headless"].each { key ->
+          def value = System.getProperty(key)
+          if (value != null) {
+              systemProperty key, value
+          }
+      }
+  }
+  ```
+- Все системные свойства без разбора не передаются.
+
+## Команды и фактический результат
+
+### Wrapper
+```
+gradlew.bat --version --console=plain
+Gradle 8.10.2
+Launcher JVM: 17.0.15 (Eclipse Adoptium 17.0.15+6)
+```
+Корректно: wrapper подтянул дистрибутив 8.10.2 и прошёл проверку SHA-256.
+
+### Defaults (сборка и тест)
+```
+gradlew.bat test --console=plain --rerun-tasks
+BUILD SUCCESSFUL
+```
+XML-отчёт `build/test-results/test/TEST-SearchTests.xml`:
+```xml
+<testsuite name="SearchTests" tests="1" skipped="0" failures="0" errors="0" ...>
+  <testcase name="successfulSearchTest()" classname="SearchTests" .../>
+</testsuite>
+```
+Значения параметров внутри тестовой JVM без `-D`: `baseUrl/browser/browserSize/headless = null`
+(используются defaults из `TestBase`), `java.version=21.0.13.1`.
+
+### Переопределение через `-D`
+```
+gradlew.bat test --console=plain --rerun-tasks "-Dheadless=true" "-DbrowserSize=1920x1080" "-DbaseUrl=https://github.com" "-Dbrowser=chrome"
+```
+Тест прошёл (BUILD SUCCESSFUL), изнутри тестовой JVM:
+```
+DIAG java.version=21.0.13.1
+DIAG baseUrl=https://github.com
+DIAG browser=chrome
+DIAG browserSize=1920x1080
+DIAG headless=true
+```
+Параметры действительно доехали **внутрь** тестовой JVM (headless-прогон зелёный).
+
+### Контролируемое падение
+- Временно сломан assertion (`text("THIS_TEXT_MUST_NOT_EXIST")`).
+- Результат: `failures=1`, `BUILD FAILED`, в отчёте сохранены
+  screenshot и page source.
+- После падения проверены процессы: `Get-Process chromedriver,chrome` →
+  **NO LEFTOVER PROCESSES** — браузер закрыт корректно и при падении.
+- Assertion восстановлен в исходный (`text("QA.GURU")`), временная диагностика
+  из теста удалена.
+
+### Финальный прогон
+```
+gradlew.bat test --console=plain --rerun-tasks
+BUILD SUCCESSFUL — failures=0 errors=0
+```
+
+## Ограничения и риски
+
+- **Firefox не проверялся**: на машине установлен только Chrome 158; прогон
+  с `-Dbrowser=firefox` не выполнялся (браузера нет). Проверка переопределения
+  сделана на Chrome (`browser`, `browserSize`, `headless`, `baseUrl`).
+- **JDK 21 скачивается Foojay** в `~/.gradle/jdks` при первой сборке — нужен
+  доступ в интернет и место на диске на новой машине.
+- **CDP mismatch (Chrome 158 vs devtools в Selenium 4.49.0 ≤ v153)** остаётся,
+  на базовый UI-поиск не влияет.
+- **Нет SLF4J-провайдера** — логи по-прежнему NOP (кандидат на фазу 4).
+- `.gitignore` пока не расширен (`.idea/`, `allure-results/` и пр.) — будет
+  закрыто в следующих фазах.
+
+## Критерий фазы 1
+
+- Тест проходит с defaults и с переопределёнными `-D` — **выполнено**.
+- Передача параметров подтверждена внутри тестовой JVM — **выполнено**.
+- Браузер закрыт и после успеха, и после контролируемого падения
+  (assertion возвращён) — **выполнено**.
