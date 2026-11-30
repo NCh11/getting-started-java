@@ -146,6 +146,22 @@ jobs:
           path: build/allure-report
           if-no-files-found: warn
 
+      # Telegram-уведомление о результатах прогона (только success/failure тестов).
+      # Статистика — из JUnit XML. Токен/chat_id — только из secrets, не логируются.
+      # Нет XML/битый XML/нет secrets => уведомление пропускается, шаг зелёный.
+      # Ошибка доставки => шаг failure (исходный failure тестов не маскируется).
+      - name: Notify Telegram
+        if: always()
+        run: python3 scripts/notify_telegram.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+
   # Публикация отчёта в GitHub Pages: постоянная ссылка на актуальный отчёт.
   # Деплой не завязан на имя ветки: публикуется отчёт любого push
   # (включая master и новые ветки) и ручного dispatch. Исключён только
