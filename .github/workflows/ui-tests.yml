@@ -1,0 +1,206 @@
+name: UI Tests
+
+# События запуска (без привязки к именам веток):
+# - workflow_dispatch: ручной запуск с переопределяемыми параметрами;
+# - push в ЛЮБУЮ ветку (тесты гоняются на каждом push);
+# - pull_request (pull_request_target НЕ используется).
+on:
+  workflow_dispatch:
+    inputs:
+      baseUrl:
+        description: 'Base URL for UI tests'
+        required: false
+        default: 'https://github.com'
+      browser:
+        description: 'Browser (chrome/firefox)'
+        required: false
+        default: 'chrome'
+      browserSize:
+        description: 'Browser window size (e.g. 1366x768)'
+        required: false
+        default: '1366x768'
+      headless:
+        description: 'Headless mode (true/false)'
+        required: false
+        default: 'true'
+      chromeArgs:
+        description: 'Chrome arguments (CI-specific, comma-separated)'
+        required: false
+        default: '--no-sandbox'
+  push:
+  pull_request:
+
+# Минимальные permissions на уровне workflow: код только на чтение.
+# Права на публикацию отчёта в Pages выдаются точечно job-у deploy-report.
+permissions:
+  contents: read
+
+# Деплой в Pages не должен выполняться параллельно: гасим предыдущий.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  ui-tests:
+    name: UI tests (Selenide + Allure)
+    runs-on: ubuntu-24.04
+
+    # Признак того, что отчёт реально собран (нужен job-у деплоя).
+    outputs:
+      report_generated: ${{ steps.report.outputs.generated }}
+
+    # Значения по умолчанию для push/PR: inputs пусты, срабатывают fallback-и.
+    env:
+      BASE_URL: ${{ inputs.baseUrl || 'https://github.com' }}
+      BROWSER: ${{ inputs.browser || 'chrome' }}
+      BROWSER_SIZE: ${{ inputs.browserSize || '1366x768' }}
+      HEADLESS: ${{ inputs.headless || 'true' }}
+      CHROME_ARGS: ${{ inputs.chromeArgs || '--no-sandbox' }}
+
+    steps:
+      # Actions закреплены по SHA (проверено через git ls-remote для тега).
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@b36c23c0d998641eff861008f374ee103c25ac73 # v4.4.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      # Явная установка браузера: не предполагаем, что нужный Chrome уже есть.
+      # Драйвер (chromedriver) подбирает Selenium Manager под фактическую версию Chrome.
+      - name: Install Google Chrome (stable)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg ca-certificates
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
+            | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
+          google-chrome --version
+
+      # CLI-генератор отчёта — отдельный слой от JVM-адаптеров. Версия закреплена (не latest).
+      - name: Install Allure CLI 2.46.2
+        run: |
+          npm install -g allure-commandline@2.46.2
+          allure --version
+
+      - name: Run UI tests
+        run: |
+          ./gradlew test --no-daemon --console=plain --rerun-tasks \
+            "-DbaseUrl=${BASE_URL}" \
+            "-Dbrowser=${BROWSER}" \
+            "-DbrowserSize=${BROWSER_SIZE}" \
+            "-Dheadless=${HEADLESS}" \
+            "-DchromeArgs=${CHROME_ARGS}"
+
+      # Диагностика для CDP/version mismatch: версии браузера и драйвера.
+      - name: Show browser/driver versions
+        if: always()
+        run: |
+          google-chrome --version || true
+          CHROMEDRIVER=$(find "$HOME/.cache/selenium" -name chromedriver 2>/dev/null | head -n1)
+          if [ -n "$CHROMEDRIVER" ]; then "$CHROMEDRIVER" --version; else echo "chromedriver not found in Selenium cache"; fi
+
+      # Артефакты создаём всегда (if: always()), даже при падении тестов.
+      - name: Upload JUnit XML
+        if: always()
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: junit-xml
+          path: build/test-results
+          if-no-files-found: warn
+
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: allure-results
+          path: build/allure-results
+          if-no-files-found: warn
+
+      # Отчёт генерируем ТОЛЬКО если есть результаты тестов.
+      # Нет результатов (ошибка компиляции/тесты не запускались) => не генерируем
+      # и явно не считаем успехом. Job при этом уже failure из-за шага тестов.
+      - name: Generate Allure report
+        id: report
+        if: always()
+        run: |
+          if ls build/allure-results/*-result.json >/dev/null 2>&1; then
+            allure generate build/allure-results -c -o build/allure-report --name "UI Tests"
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Allure result files found (compilation error or tests did not run); report is NOT generated."
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Allure report (artifact)
+        if: always() && steps.report.outputs.generated == 'true'
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        with:
+          name: allure-report
+          path: build/allure-report
+          if-no-files-found: warn
+
+      # Telegram-уведомление о результатах прогона (только success/failure тестов).
+      # Статистика — из JUnit XML. Токен/chat_id — только из secrets, не логируются.
+      # Нет XML/битый XML/нет secrets => уведомление пропускается, шаг зелёный.
+      # Ошибка доставки => шаг failure (исходный failure тестов не маскируется).
+      - name: Notify Telegram
+        if: always()
+        run: python3 scripts/notify_telegram.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+
+  # Публикация отчёта в GitHub Pages: постоянная ссылка на актуальный отчёт.
+  # Деплой не завязан на имя ветки: публикуется отчёт любого push
+  # (включая master и новые ветки) и ручного dispatch. Исключён только
+  # pull_request — чтобы код из fork-PR не публиковался (защита по событию).
+  deploy-report:
+    name: Deploy Allure report to Pages
+    needs: ui-tests
+    # Деплой при наличии собранного отчёта, если это push/ручной запуск.
+    # Нет завязки на конкретную ветку — работает для master и новых веток.
+    if: >-
+      always()
+      && needs.ui-tests.outputs.report_generated == 'true'
+      && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Download Allure report artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: allure-report
+          path: ./_site
+
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: ./_site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

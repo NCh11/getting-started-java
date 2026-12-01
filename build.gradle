@@ -6,11 +6,29 @@ repositories {
     mavenCentral()
 }
 
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+// Отдельная конфигурация для AspectJ-агента (runtime-weaving для @Step).
+// jar агента резолвится явно, без хрупкого поиска по имени файла.
+configurations {
+    allureAspectjweaver
+}
+
 dependencies {
     testImplementation(
             "com.codeborne:selenide:7.18.2",
-            "org.junit.jupiter:junit-jupiter:6.1.3")
+            "org.junit.jupiter:junit-jupiter:6.1.3",
+            "io.qameta.allure:allure-jupiter:3.1.1",
+            "io.qameta.allure:allure-selenide:3.1.1")
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+    // SLF4J-провайдер: убирает "No SLF4J providers were found" (фазы 0-1).
+    testRuntimeOnly "org.slf4j:slf4j-simple:2.0.20"
+    // Агент AspectJ для runtime-weaving аннотации @Step.
+    allureAspectjweaver "org.aspectj:aspectjweaver:1.9.27"
 }
 
 tasks.withType(JavaCompile) {
@@ -19,4 +37,26 @@ tasks.withType(JavaCompile) {
 
 test {
     useJUnitPlatform()
+
+    // Явно пробрасываем только параметры запуска тестов из -D в тестовую JVM.
+    // Не передаём все системные свойства без разбора.
+    // chromeArgs — CI-специфичные аргументы браузера (например, --no-sandbox на hosted runner).
+    ["baseUrl", "browser", "browserSize", "headless", "chromeArgs"].each { key ->
+        def value = System.getProperty(key)
+        if (value != null) {
+            systemProperty key, value
+        }
+    }
+
+    // Результаты Allure пишем в build/allure-results.
+    systemProperty "allure.results.directory",
+            layout.buildDirectory.dir("allure-results").get().asFile.absolutePath
+
+    // AspectJ-агент обязателен для @Step; без него шаги молча не записываются.
+    jvmArgs "-javaagent:${configurations.allureAspectjweaver.asPath}"
+
+    // Очистка результатов перед прогоном: старые allure-results не смешиваются с новыми.
+    doFirst {
+        delete layout.buildDirectory.dir("allure-results").get().asFile
+    }
 }
