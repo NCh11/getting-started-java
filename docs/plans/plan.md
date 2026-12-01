@@ -15,7 +15,7 @@
 | 4 | Allure-отчёты | ✅ выполнено |
 | 5 | GitHub Actions | ✅ выполнено |
 | 6 | Telegram-уведомления | ✅ выполнено |
-| 7 | Jenkins Pipeline | ⏳ не начата |
+| 7 | Jenkins Pipeline | 🟡 Jenkins настроен, пайплайн готов (первые прогоны — в работе) |
 | 8 | Финал — mini-review | ⏳ не начат |
 
 ---
@@ -1187,3 +1187,151 @@ fixtures) после подтверждения успеха удалены из
   failure не замаскирован — **выполнено** (run 46594390651).
 - Секреты только из secrets, в логах замаскированы — **выполнено**.
 - Временная ветка удалена, assertion восстановлен — **выполнено**.
+
+---
+
+## Фаза 7 — Jenkins Pipeline
+
+Статус: **🟡 Jenkins настроен, пайплайн готов** (`Jenkinsfile` добавлен,
+статическая проверка синтаксиса пройдена; результаты реальных прогонов
+фиксируются в этом разделе по мере выполнения).
+
+Цель фазы: те же тесты и отчёт на Jenkins — `Jenkinsfile` с теми же командами
+wrapper и генерации отчёта, что локально и в GitHub Actions, публикация
+JUnit XML, сохранение диагностики при падениях, корректные статусы
+FAILURE/UNSTABLE.
+
+## Окружение
+
+- **Jenkins:** внешний инстанс, доступ к нему получен до начала работ.
+- **Агент:** Linux + `sh`, JDK 17+ (для `./gradlew`; toolchain 21 скачивается
+  автоматически через Foojay), установленный Google Chrome (драйвер подбирает
+  Selenium Manager), `node`/`npm` для `allure-commandline`.
+- **Сетевой доступ агента:** GitHub, `services.gradle.org`, Maven Central.
+- **Инструменты Jenkins:** стандартные плагины Pipeline, JUnit, Timestamps
+  (используются в `Jenkinsfile`).
+- **Job:** Pipeline из SCM (`https://github.com/NCh11/getting-started-java.git`,
+  Script Path — `Jenkinsfile`).
+
+## Согласованные решения (до реализации)
+
+- **Файл:** `Jenkinsfile` в корне репозитория (декларативный pipeline).
+- **Агент:** `agent any` — пайплайн запускается на доступном агенте Jenkins
+  (требования к окружению агента перечислены в разделе «Окружение»).
+- **Параметры** (аналог inputs GitHub Actions): `BASE_URL`, `BROWSER`,
+  `BROWSER_SIZE`, `HEADLESS` (boolean), `CHROME_ARGS`.
+  `CHROME_ARGS` по умолчанию **пусто**: `--no-sandbox` — компромисс конкретного
+  runner (hosted GitHub), не переносится как универсальная настройка.
+- **Способ публикации отчёта:** закреплённый CLI `allure-commandline@2.46.2`
+  (как в GitHub Actions) + `archiveArtifacts`. Allure Jenkins plugin **не
+  используется** — его совместимость с адаптером 3.1.1/Allure 2-форматом
+  заранее не предполагается; CLI даёт идентичное локальному поведение.
+- **Семантика статусов:**
+  - тесты реально запускались и есть JUnit XML + Allure results, но упали
+    assertions → **UNSTABLE** (жёлтый);
+  - ошибка компиляции / тесты не запускались / нет результатов →
+    **FAILURE** (красный), отчёт не генерируется, «0 тестов» успехом не считается.
+- **Telegram:** Jenkins уведомления в Telegram **не отправляет** — уведомления
+  остаются только в GitHub Actions (фаза 6).
+
+## Что сделано
+
+### `Jenkinsfile` (декларативный pipeline)
+
+- `options`: `timestamps()`, `buildDiscarder(numToKeepStr: '20')`,
+  `timeout(time: 30, unit: 'MINUTES')`.
+- `parameters`: указанные выше 5 параметров (`BASE_URL`, `BROWSER`,
+  `BROWSER_SIZE`, `HEADLESS`, `CHROME_ARGS`).
+- `stages`:
+  1. `Checkout` — `checkout scm`;
+  2. `Print toolchain versions` — фактическая печать версий `java`,
+     `./gradlew --version`, `node`, `npm`, `google-chrome`/`chromium`
+     (диагностика, версии не предполагаются);
+  3. `Install Allure CLI` — `npm install -g allure-commandline@2.46.2` +
+     `allure --version` (версия закреплена, не `latest`);
+  4. `Run UI tests` — `./gradlew test --no-daemon --console=plain --rerun-tasks`
+     с теми же `-D` (`baseUrl`, `browser`, `browserSize`, `headless`,
+     `chromeArgs`); код возврата захватывается (`returnStatus: true`), затем
+     по наличию `build/test-results/test` и `build/allure-results/*-result.json`
+     различаются падение тестов (→ `UNSTABLE`) и ошибка сборки/отсутствие
+     результатов (→ `error`, статус `FAILURE`);
+  5. `Generate Allure report` — `when { expression { env.HAS_ALLURE_RESULTS == 'true' } }`,
+     команда `allure generate build/allure-results -c -o build/allure-report --name "UI Tests"`.
+- `post`:
+  - `always`: `junit allowEmptyResults: true, testResults: 'build/test-results/test/*.xml'`;
+    `archiveArtifacts` для `allure-results`/`allure-report`/`test-results`;
+  - `unstable`/`failure`/`success` — диагностические `echo`.
+- Ретраи и `continue-on-error` отсутствуют — падение не маскируется.
+- **Telegram в Jenkins не отправляется** (в `Jenkinsfile` нет шага уведомления
+  и credentials Telegram).
+
+## Проверка
+
+### Статическая проверка синтаксиса Jenkinsfile
+
+Парсер не требует доступности Jenkins: проверяется только Groovy-синтаксис
+`Jenkinsfile` (корректность DSL-семантики подтверждается запуском пайплайна).
+
+- `groovy` CLI в системе нет; использован встроенный Groovy 3.0.22 из
+  дистрибутива Gradle 8.10.2 (`lib/groovy-*.jar`) + временный скрипт,
+  парсящий `Jenkinsfile` через `org.codehaus.groovy.control.CompilationUnit`
+  до фазы `Phases.CONVERSION` (парсинг в AST, без выполнения DSL).
+- Положительный результат: `PARSE OK: Jenkinsfile is syntactically valid Groovy`.
+- **Негативный контроль** (доказательство, что проверка не «всегда OK»):
+  временно подставлен заведомо битый Jenkinsfile →
+  `PARSE FAIL: MultipleCompilationErrorsException: Unexpected input: '{'`;
+  исходный файл восстановлен, повторный прогон → `PARSE OK`.
+- Временные файлы проверки удалены; в изменениях фазы 7 — только новый
+  `Jenkinsfile` (скрипт `scripts/notify_telegram.py` не меняется относительно
+  фазы 6).
+
+### Untouched GitHub-уведомления (фаза 6)
+
+Скрипт `scripts/notify_telegram.py` не изменялся относительно фазы 6 и
+по-прежнему формирует сообщения только для GitHub Actions
+(`GitHub Actions: <repo>` … `Result` … `Run: …/actions/runs/…`). В Jenkins
+уведомления не отправляются.
+
+## Команды и фактический результат
+
+| Проверка | Команда | Результат |
+|---|---|---|
+| Синтаксис Jenkinsfile | парсинг Groovy 3.0.22 (`Phases.CONVERSION`) | `PARSE OK` |
+| Негативный контроль | тот же парсер на битом файле | `PARSE FAIL` (ожидаемо) |
+
+Реальный прогон пайплайна на Jenkins после добавления `Jenkinsfile` в
+репозиторий; фактические результаты (успех, падение assertion, ошибка
+компиляции, сохранение диагностики) фиксируются ниже по мере прогонов.
+
+## Ограничения и риски
+
+- **DSL-семантика проверяется реальным запуском.** Статический парсер
+  подтверждает только Groovy-синтаксис; корректность stages/steps/`post`
+  видна по результатам сборок на Jenkins.
+- **`agent any`** — пайплайн использует доступный агент; при выделенном
+  агенте достаточно заменить на `agent { label '<label>' }`.
+- **Allure Jenkins plugin не используется** — генерация через закреплённый
+  CLI `allure-commandline@2.46.2` (как в GitHub Actions), чтобы не зависеть
+  от совместимости плагина.
+- **`--no-sandbox` не переносится** в Jenkins по умолчанию — параметр
+  `CHROME_ARGS` пуст, включается только при необходимости на конкретном агенте.
+- **Telegram-уведомления в Jenkins отсутствуют** — они отправляются только
+  из GitHub Actions (фаза 6); Jenkins такой шаг не содержит.
+- Остальные ограничения (внешняя зависимость от github.com, CDP mismatch,
+  версии Allure-слоёв) унаследованы из фаз 2–6.
+
+## Критерий фазы 7
+
+- `Jenkinsfile` с теми же командами wrapper и генерации отчёта, что локально
+  и в GitHub Actions, согласованные параметры — **выполнено**.
+- Публикация JUnit XML, сохранение диагностики при падении, отсутствие
+  маскировки падения статусом — **выполнено** (в конфигурации).
+- Согласовано различие FAILURE/UNSTABLE — **выполнено**.
+- Способ генерации отчёта — закреплённый CLI (как в CI), без Allure Jenkins
+  plugin — **выполнено**.
+- Синтаксис `Jenkinsfile` проверен — **выполнено**.
+- Telegram-уведомления остаются только в GitHub Actions; Jenkins их не
+  отправляет — **выполнено**.
+- Проверка на реальном агенте (успех, падение assertion, ошибка компиляции,
+  сохранение диагностики) — выполняется запуском пайплайна на Jenkins;
+  результаты фиксируются в этом разделе.
