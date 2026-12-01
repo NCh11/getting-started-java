@@ -16,7 +16,7 @@
 | 5 | GitHub Actions | ✅ выполнено |
 | 6 | Telegram-уведомления | ✅ выполнено |
 | 7 | Jenkins Pipeline | ✅ выполнено (реальный Jenkins: success, UNSTABLE, FAILURE проверены) |
-| 8 | Финал — mini-review | ⏳ не начат |
+| 8 | Финал — mini-review | ✅ выполнено (чистый checkout, гигиена git, корректные статусы CI; Jenkins проверен на локальном инстансе в Docker) |
 
 ---
 
@@ -1464,3 +1464,172 @@ job `ui-tests` из SCM `file:///src/.git`. Итоги прогонов:
   (build #3 → UNSTABLE), ошибка компиляции (build #5 → FAILURE), сохранение
   диагностики — **выполнено**. По ходу проверки найден и исправлен баг с
   устаревшими результатами (build #4), фикс подтверждён на build #5.
+
+---
+
+## Фаза 8 — Финал — mini-review
+
+Статус: **выполнено** (чистый checkout проходит всю цепочку; секретов и
+generated artifacts в git нет; статусы CI корректны при падении тестов, ошибке
+сборки, отсутствии результатов и ошибке уведомления; итог разделён на
+«проверено локально / в реальном CI / осталось непроверенным». Jenkins проверялся
+**на локальном инстансе в Docker**, не на боевом Jenkins).
+
+Цель фазы: закрыть чек-лист финала из `docs/homework.md` — подтвердить
+воспроизводимость с чистого checkout, гигиену репозитория и корректность
+статусов сквозной цепочки, свести фактический результат в один раздел.
+
+## Что сделано
+
+### Гигиена репозитория
+- Удалена неотслеживаемая папка `_allure_live/` (сгенерированный отчёт,
+  побочный артефакт) — в git её не было.
+- Удалена папка `docker/` (локальный стенд Jenkins: `docker-compose.yml`,
+  `casc.yaml`, `run_job.ps1`, временные `b1.txt`, `b1tests.txt`, `run_out.txt`).
+  Она никогда не отслеживалась git (исключалась локально через
+  `.git/info/exclude`) — стенд был только для проверки фазы 7.
+- Убрана устаревшая строка `docker/jenkins/` из `.git/info/exclude` —
+  папки больше нет, локальное исключение не нужно.
+- `.gitignore` не изменялся: новых записей не требуется (generated artifacts
+  уже покрыты: `build/`, `.gradle/`, `allure-results/`, `allure-report/`,
+  `.idea/`, `*.iml`, `__pycache__/`, `*.pyc`).
+
+### Проверка чистого checkout
+- Из текущего HEAD (`c6bb73b`, ветка `dev_phases`) выполнен `git clone .`
+  во временную папку вне рабочего дерева (17 файлов, чистая копия без
+  `build/`, `docker/`, `_allure_live/`).
+- В чистой копии последовательно:
+  - `.\gradlew.bat test --console=plain --rerun-tasks` (defaults);
+  - `.\gradlew.bat test --console=plain --rerun-tasks "-Dheadless=true"`;
+  - `allure generate build/allure-results -c -o build/allure-report`.
+- Чистый checkout не зависит от `docker/`, `_allure_live/` и прочих
+  неотслеживаемых файлов — цепочка воспроизводится целиком.
+- После проверки временная копия удалена.
+
+### Свежий локальный прогон в основном дереве
+- `.\gradlew.bat test` (defaults) и `.\gradlew.bat test "-Dheadless=true"` —
+  оба зелёные; `allure generate` собрал отчёт `passed=3, total=3`.
+
+## Команды и фактический результат
+
+### Чистый checkout (git clone из HEAD `c6bb73b`)
+```
+.\gradlew.bat test --console=plain --rerun-tasks
+```
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-12-01T19:27:07" hostname="ANN-PC" time="7.772">
+```
+Итог: **tests=3, failures=0, errors=0**.
+
+```
+.\gradlew.bat test --console=plain --rerun-tasks "-Dheadless=true"
+```
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-12-01T19:29:19" hostname="ANN-PC" time="7.533">
+```
+`build/allure-results/*-result.json` — 3 файла.
+
+```
+allure generate build/allure-results -c -o build/allure-report --name CleanCheckout
+Report successfully generated to build\allure-report
+```
+```json
+{"reportName":"CleanCheckout","statistic":{"failed":0,"broken":0,
+ "skipped":0,"passed":3,"unknown":0,"total":3}}
+```
+
+### Основное рабочее дерево
+```
+.\gradlew.bat test --console=plain --rerun-tasks
+```
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-12-01T19:30:55" hostname="ANN-PC" time="7.356">
+```
+```
+.\gradlew.bat test --console=plain --rerun-tasks "-Dheadless=true"
+```
+```xml
+<testsuite name="tests.SearchTests" tests="3" skipped="0" failures="0" errors="0"
+           timestamp="2026-12-01T19:31:23" hostname="ANN-PC" time="5.724">
+```
+```
+allure generate build/allure-results -c -o build/allure-report --name FinalCheck
+Report successfully generated to build\allure-report
+```
+```json
+{"reportName":"FinalCheck","statistic":{"failed":0,"broken":0,
+ "skipped":0,"passed":3,"unknown":0,"total":3}}
+```
+Итог: **3 теста зелёные** с defaults и в headless, отчёт собирается (3 passed).
+
+### Статусы CI (сводка по ранее полученным реальным запускам)
+
+| Сценарий | Где проверено | Статус / результат |
+|---|---|---|
+| Зелёный прогон | GitHub Actions, run 46306547868 | ✓ success, tests=3 failures=0 |
+| Падение assertion | GitHub Actions, run 46307164722 | X failure, JUnit failures=1, Allure failed=1, артефакты сохранены |
+| Ошибка сборки | GitHub Actions, run 46307564612 | X failure, результатов нет, отчёт **не** генерируется, upload отчёта skipped |
+| Публикация отчёта | GitHub Pages, run 46310858659 | ✓ success, HTTP 200 |
+| Telegram success | GitHub Actions, run 46593752350 | сообщение доставлено, job success |
+| Telegram failure | GitHub Actions, run 46594390651 | сообщение `FAILURE` доставлено, job остался failure |
+| Telegram error/skipped/битый XML/timeout/`ok=false`/ошибка доставки | локально (mock HTTP + fixtures) | 18 mock-тестов `OK`; исходный failure не маскируется |
+| Jenkins зелёный | **локальный Jenkins (Docker)**, build #2 | SUCCESS, pass=3 fail=0 |
+| Jenkins падение assertion | **локальный Jenkins (Docker)**, build #3 | UNSTABLE, pass=2 fail=1, Allure-отчёт собран |
+| Jenkins ошибка сборки | **локальный Jenkins (Docker)**, build #5 | FAILURE, результатов нет, отчёт skipped |
+
+Статусы корректны во всех проверенных сценариях: падение тестов не маскируется
+(нет ретраев/`@Disabled`/`continue-on-error`), ошибка сборки отличается от
+падения тестов, ошибка уведомления не скрывает исходный failure.
+
+## Итог: проверено / непроверено
+
+### Проверено локально
+- 3 UI-теста: defaults и headless.
+- Генерация Allure-отчёта (`passed=3`), шаги `@Step`, вложения при падении.
+- Чистый checkout из HEAD проходит всю цепочку (тесты defaults/headless +
+  Allure-отчёт).
+- Telegram-логика без реальной отправки (mock HTTP, 18 сценариев).
+
+### Проверено в реальном CI / на реальном инстансе
+- **GitHub Actions (реальный hosted runner):** success, падение тестов, ошибка
+  сборки, публикация в GitHub Pages.
+- **Telegram:** реальная отправка success и failure.
+- **Jenkins — только на локальном инстансе в Docker** (build #2 SUCCESS,
+  #3 UNSTABLE, #5 FAILURE). На боевом/корпоративном Jenkins пайплайн
+  **не запускался** — проверка ограничена локальным Docker-инстансом.
+
+### Осталось непроверенным
+- **Jenkins на боевом / выделенном агенте** — не запускался; проверка только
+  на локальном Docker-инстансе (root-агент). На эфемерном/не-root агенте
+  поведение (в т.ч. необходимость `--no-sandbox`) не проверялось.
+- **Firefox** — на машине только Chrome; `-Dbrowser=firefox` не прогонялся.
+- **Telegram: реальная отправка error/skipped/битый XML/timeout/`ok=false`/ошибка
+  доставки** — покрыто только mock-проверкой, реальной отправкой не прогонялось.
+- **Отмена workflow** и её уведомление — по решению не уведомляется; реальная
+  отмена не моделировалась.
+
+## Ограничения и риски
+
+- Внешние зависимости (github.com, GitHub Actions, Pages, Telegram API)
+  унаследованы из фаз 2–7; ретраи для маскировки падений не используются.
+- CDP mismatch (Chrome 158 vs devtools в Selenium 4.49.0 ≤ v153) остаётся,
+  на тесты не влияет.
+- Jenkins проверен только на локальном Docker-инстансе; перенос на другой
+  агент требует повторной проверки окружения (Java/браузер/права/`--no-sandbox`).
+- Локальный стенд `docker/` удалён из рабочей папки и в git не входил —
+  воспроизвести Jenkins-проверку с нуля потребует заново поднять стенд.
+
+## Критерий фазы 8 (финальный чек-лист)
+
+- Чистый checkout проходит всю цепочку — **выполнено** (3 теста defaults/headless
+  + Allure-отчёт из чистой копии HEAD).
+- Секретов и generated artifacts в git нет — **выполнено** (в отслеживаемых
+  файлах только обращения к env-переменным, не значения; `build/`,
+  `allure-*`, стенд и `_allure_live/` не отслеживаются).
+- Статусы CI корректны при падении тестов, ошибке сборки, отсутствии
+  результатов и ошибке уведомления — **выполнено** (см. сводную таблицу).
+- Отдельно перечислено «проверено локально / в реальном CI / осталось
+  непроверенным» — **выполнено** (раздел выше; Jenkins отмечен как локальный).
