@@ -14,7 +14,7 @@
 | 3 | Page Object | ✅ выполнено |
 | 4 | Allure-отчёты | ✅ выполнено |
 | 5 | GitHub Actions | ✅ выполнено |
-| 6 | Telegram-уведомления | ⏳ не начата |
+| 6 | Telegram-уведомления | ✅ выполнено |
 | 7 | Jenkins Pipeline | ⏳ не начата |
 | 8 | Финал — mini-review | ⏳ не начат |
 
@@ -1038,3 +1038,152 @@ Java/браузера/драйвера/CLI отчёта, закреплённы�
   (run 46310858659 success, HTTP 200, отчёт с `allure-report-uuid`).
 - Деплой не завязан на имя ветки (политика `*`, условие по событию) и
   работает для `master` и новых веток — **выполнено**.
+
+---
+
+## Фаза 6 — Telegram-уведомления
+
+Статус: **выполнено** (уведомления реально отправлены в Telegram: success и
+контролируемое падение; job при падении тестов остаётся failure; секреты не
+логируются; временная ветка удалена).
+
+Цель фазы: информативное сообщение о результатах прогона — проект, CI,
+branch/commit, статус, passed/failed/skipped, ссылка на запуск. Статистика —
+только из JUnit XML, не из внутренних файлов Allure-отчёта.
+
+## Согласованные решения (до реализации)
+
+- **CI:** GitHub Actions; уведомление — шаг внутри существующего job `ui-tests`
+  (отдельный `workflow_run`-workflow не заводили).
+- **Исходы:** только **успех** и **падение тестов** (есть JUnit XML и `tests > 0`).
+  **Отмена — не уведомляется** (по требованию). Нет XML / битый XML / 0 тестов
+  (ошибка сборки или тесты не запускались) — уведомление **не отправляется**.
+- **Язык:** Python 3, только stdlib (`urllib.request`, `xml.etree.ElementTree`,
+  `json`, `argparse`), без внешних зависимостей.
+- **Secrets:** `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` — только из secrets.
+- **Нет secrets:** скрипт логирует `Secrets not set; skip notification`
+  и завершается `exit 0` (fork-PR без секретов не падает).
+- **Сообщение:** plain text (без `parse_mode`) — не нужен escaping `_`/`*`.
+- **Ошибка доставки:** код возврата скрипта отвечает только за уведомление;
+  исходный статус тестов не маскируется. Если тесты упали — job уже failure;
+  если тесты прошли, а уведомление не ушло — job становится failure.
+
+## Что сделано
+
+### `scripts/notify_telegram.py`
+- `discover_xml(dir)` — отсортированный список `*.xml` в
+  `build/test-results/test` (пустой каталог → `[]`).
+- `parse_junit_files(paths)` — суммирует **только верхнеуровневые**
+  `<testsuite>` (корень `testsuite` или дети `testsuites`); вложенные `testsuite`
+  не дублируются. Учитывает `tests`, `failures`, `errors`, `skipped`;
+  `passed = tests - failures - errors - skipped`.
+  - битый/нечитаемый XML → `None` (уведомление не отправляется);
+  - несколько XML-файлов суммируются.
+- `Stats.status` → `FAILURE` при `failures>0` или `errors>0`, иначе `SUCCESS`.
+- `build_message(stats, ctx)` — plain-text: `GitHub Actions: <repo>`,
+  `Branch`, `Commit` (короткий SHA), `Result`, строка `Tests: N | passed |
+  failed | errors | skipped`, ссылка `Run: <server>/<repo>/actions/runs/<id>`.
+- `send_message(...)` — POST в `https://api.telegram.org/bot<token>/sendMessage`
+  (`chat_id` + `text`, timeout 10 c по умолчанию); проверка **HTTP 200** и
+  `ok == true`. Ошибки (`HTTPError`, `URLError`, timeout, невалидный JSON,
+  `ok!=true`) → `DeliveryError` с **безопасным** текстом (URL с токеном и тело
+  ответа не логируются).
+- `main(...)` — порядок: нет XML → skip (exit 0); битый XML → skip (exit 0);
+  `tests == 0` → skip (exit 0); нет secrets → skip (exit 0); иначе отправка;
+  успех → exit 0, ошибка доставки → exit 1.
+
+### `.github/workflows/ui-tests.yml`
+- В конец job `ui-tests`, после шагов с артефактами, добавлен шаг:
+  ```yaml
+  - name: Notify Telegram
+    if: always()
+    run: python3 scripts/notify_telegram.py
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_REF_NAME: ${{ github.ref_name }}
+      GITHUB_SHA: ${{ github.sha }}
+      GITHUB_RUN_ID: ${{ github.run_id }}
+      GITHUB_SERVER_URL: ${{ github.server_url }}
+  ```
+- `if: always()` — шаг выполняется и при падении тестов; `if` по событию
+  отмены не добавляли (отмена не уведомляется).
+
+## Проверка до реальной отправки (mock HTTP + fixtures)
+
+Локально проверены все сценарии домашки с mock-сервером на `http.server`.
+Итог прогона: **18 тестов, `OK`** (`Ran 18 tests in 5.088s`). Покрытие:
+success, failure, error, skipped, отсутствующий XML, битый XML, ошибка до
+тестов (нет XML), нет секретов, HTTP-ошибка (500), `ok=false`, timeout,
+«исходный failure сохраняется при ошибке уведомления», суммирование
+нескольких XML, игнор вложенных `testsuite`, проверка полей сообщения.
+
+По согласованию с заказчиком временные файлы mock-проверки (тест-скрипт и
+fixtures) после подтверждения успеха удалены из репозитория — в коммит фазы 6
+вошли только сам скрипт и шаг workflow.
+
+## Команды и фактический результат (реальный GitHub CI)
+
+Репозиторий: `NCh11/getting-started-java`, ветка `dev_phases`, коммит `b625b54`.
+
+### Успешный прогон (push)
+- Run: **46593752350** — статус **✓ success**.
+- Шаг `Notify Telegram` выполнен, в логе:
+  `[notify_telegram] Telegram notification sent (status=SUCCESS)`.
+- Секреты в логе замаскированы: `TELEGRAM_BOT_TOKEN: ***`,
+  `TELEGRAM_CHAT_ID: ***` (значения не раскрываются).
+- Сообщение в Telegram фактически получено (branch `dev_phases`, commit
+  `b625b54`, status `SUCCESS`, passed/failed/skipped, ссылка на run).
+
+### Контролируемое падение (временная ветка)
+- Ветка `ci-telegram-failure-check`, временно сломан assertion
+  (`shouldHaveResult("THIS_MUST_NOT_EXIST_123")`).
+- Run: **46594390651** — статус **X failure** (падение теста).
+- Шаг `Notify Telegram` выполнен, в логе:
+  `[notify_telegram] Telegram notification sent (status=FAILURE)`.
+- Job остался **failure** — исходный failure тестов не замаскирован ошибкой/
+  фактом уведомления.
+- Сообщение со статусом `FAILURE` фактически получено.
+
+### Очистка
+- Временная ветка `ci-telegram-failure-check` удалена локально (`git branch -D`)
+  и на `origin` (`git push origin --delete`).
+- Assertion восстановлен в исходный (`QA.GURU`), рабочее дерево чистое
+  (`working tree clean`), HEAD — `b625b54` на `dev_phases`.
+
+### Диагностика при настройке бота (404/401)
+- 404 при `getUpdates`/`getMe` — лишний символ `%` в URL между `bot` и
+  токеном (ломает путь). Токен получен заново копированием из @BotFather.
+- 401 — неверный/искажённый токен (путь распознан, токен недействителен).
+  После чистого копирования `getMe` вернул `ok:true`, `chat_id` получен через
+  `getUpdates`, оба секрета добавлены в GitHub Secrets.
+
+## Ограничения и риски
+
+- **Только success/failure тестов.** Отмена workflow и ошибка сборки/отсутствие
+  результатов не уведомляются (осознанное решение). Отмена также не
+  гарантирует запуск `if: always()`-шагов в GitHub.
+- **Уведомление внутри job `ui-tests`.** Если упадёт сам шаг `Notify Telegram`
+  (ошибка доставки), job станет failure — это намеренно: ошибка уведомления
+  не скрывается.
+- **Секреты недоступны для fork-PR** (по политике GitHub) — там уведомление
+  пропускается (`Secrets not set`), это ожидаемо.
+- **mock-тесты и fixtures удалены** из репозитория по согласованию; повторная
+  проверка логики без реальной отправки в будущем потребует заново поднять
+  локальный mock (поведение скрипта при этом не изменилось).
+- **Внешняя зависимость от Telegram API** (сеть, timeout, HTTP 200/`ok`):
+  ошибка доставки видна как failure шага и не маскирует статус тестов.
+- **Внешняя зависимость от github.com** в тестах сохраняется (HTTP 429 и пр.),
+  как в фазах 2–5.
+
+## Критерий фазы 6
+
+- Проверка без реальной отправки (fixtures + mock HTTP) по всем сценариям —
+  **выполнено** (18 тестов, `OK`; временные файлы после согласования удалены).
+- Реальная отправка success: сообщение доставлено, `status=SUCCESS` —
+  **выполнено** (run 46593752350).
+- Контролируемое падение: сообщение `status=FAILURE`, job — failure, исходный
+  failure не замаскирован — **выполнено** (run 46594390651).
+- Секреты только из secrets, в логах замаскированы — **выполнено**.
+- Временная ветка удалена, assertion восстановлен — **выполнено**.
