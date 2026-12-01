@@ -1264,8 +1264,9 @@ FAILURE/UNSTABLE.
      драйвера в кэшах и запуск `selenium-manager --browser chrome --debug`;
   5. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit),
      изоляция кэша драйверов Selenium в `build/se-cache` через
-     `SE_CACHE_PATH` (кэш сборки очищается перед прогоном; общий
-     `~/.cache/selenium` агента не трогается), затем
+     `SE_CACHE_PATH` (кэш **не очищается**: Selenium Manager переиспользует
+     уже скачанные Chrome/драйвер; общий `~/.cache/selenium` агента не
+     трогается), `chmod +x` на найденный `chromedriver`, затем
      `./gradlew test --no-daemon --console=plain --rerun-tasks`
      с теми же `-D` (`baseUrl`, `browser`, `browserSize`, `headless`,
      `chromeArgs`); код возврата захватывается (`returnStatus: true`), затем
@@ -1347,7 +1348,28 @@ Exec failed, error: 2 (No such file or directory)
   кэш сборки, общий `~/.cache/selenium` не трогается;
 - `chmod +x gradlew || true` — страховка execute-bit.
 
-После этих правок — повторный прогон; результаты фиксируются ниже
+**Итерация 4 — диагностика WebDriver.** Стадия `Diagnose WebDriver` показала:
+- `chromedriver` **не в PATH** и **Chrome в системе не установлен**;
+- CfT доступен (`known-good-versions: HTTP 200`; `storage.googleapis: 403` —
+  норма для листинга каталога, файлы качаются);
+- `selenium-manager --debug` успешно **скачал Chrome for Testing и chromedriver**
+  в изолированный кэш: `chrome 158.0.8127.88 … at build/se-cache/chrome/…`,
+  `chromedriver 158.0.8127.88 already in the cache`,
+  `Driver path: …/build/se-cache/chromedriver/linux64/158.0.8127.88/chromedriver`.
+
+**Причина `Cannot run program chromedriver: error: 2`:** в `Run UI tests`
+стояло `rm -rf "$SE_CACHE_PATH"` — кэш очищался **после** того, как диагностика
+его наполнила, и драйвер удалялся перед запуском тестов (а Selenium Manager
+брал версию из metadata). Заодно это объясняло долгие прогоны — Chrome ~сотни МБ
+качался заново.
+
+**Фикс (итерация 5):**
+- кэш `build/se-cache` **не очищаем** — Selenium Manager переиспользует уже
+  скачанные Chrome/драйвер (сам управляет версиями и TTL);
+- `chmod +x` на найденный `chromedriver` как страховка execute-bit;
+- всё по-прежнему изолировано в workspace, общий `~/.cache/selenium` не трогаем.
+
+После этого — повторный прогон; результаты фиксируются ниже
 (успех, падение assertion → UNSTABLE, ошибка сборки → FAILURE).
 
 ## Ограничения и риски
@@ -1360,6 +1382,9 @@ Exec failed, error: 2 (No such file or directory)
 - **Allure Jenkins plugin не используется** — генерация через закреплённый
   CLI `allure-commandline@2.46.2` (как в GitHub Actions), чтобы не зависеть
   от совместимости плагина.
+- **На агенте нет системного Chrome** — Selenium Manager скачивает Chrome for
+  Testing и драйвер в изолированный кэш `build/se-cache`; поэтому кэш **нельзя
+  очищать** между «диагностикой» и «тестами» (это удаляло драйвер).
 - **`--no-sandbox` не переносится** в Jenkins по умолчанию — параметр
   `CHROME_ARGS` пуст, включается только при необходимости на конкретном агенте
   (это компромисс конкретного runner, не универсальная настройка).

@@ -128,16 +128,21 @@ pipeline {
                     // Страховка: гарантируем execute-bit на gradlew (в git 100755,
                     // но на некоторых агентах checkout может сбросить права).
                     sh 'chmod +x gradlew || true'
-                    // Selenium Manager: изолируем кэш драйверов в build/ через
-                    // официальную переменную SE_CACHE_PATH (см. документацию
-                    // Selenium Manager). Общий ~/.cache/selenium агента НЕ трогаем.
-                    // Чистим только собственный кэш сборки (битый chromedriver
-                    // давал SessionNotCreatedException).
+                    // Selenium Manager: кэш драйверов/браузера изолирован в
+                    // build/se-cache через официальную переменную SE_CACHE_PATH.
+                    // Общий ~/.cache/selenium агента НЕ трогаем.
+                    // ВАЖНО: кэш НЕ чистим — Selenium Manager переиспользует уже
+                    // скачанные Chrome/драйвер (на агенте Chrome в системе не
+                    // установлен, менеджер качает Chrome for Testing в кэш).
+                    // Ранее rm -rf кэша удалял драйвер перед тестами ->
+                    // "Cannot run program chromedriver: error: 2".
                     sh '''
                         export SE_CACHE_PATH="$WORKSPACE/build/se-cache"
-                        rm -rf "$SE_CACHE_PATH" || true
+                        mkdir -p "$SE_CACHE_PATH"
                         echo "SE_CACHE_PATH=$SE_CACHE_PATH"
-                        echo "Chrome: $(google-chrome --version 2>/dev/null || echo 'not found')"
+                        # Гарантируем execute-bit на уже скачанном драйвере (если есть).
+                        find "$SE_CACHE_PATH" -type f -name chromedriver -exec chmod +x {} + 2>/dev/null || true
+                        echo "Chrome in PATH: $(google-chrome --version 2>/dev/null || echo 'not installed (Selenium Manager uses cached Chrome for Testing)')"
                     '''
                     def chromeArgs = params.CHROME_ARGS?.toString() ?: ''
                     def testCommand = """
