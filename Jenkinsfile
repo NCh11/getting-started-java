@@ -91,6 +91,35 @@ pipeline {
             }
         }
 
+        stage('Diagnose WebDriver') {
+            steps {
+                // Диагностика окружения агента (не ломает сборку): есть ли
+                // chromedriver в PATH, доступны ли CfT-эндпоинты и что
+                // сообщает selenium-manager при попытке получить драйвер.
+                sh '''
+                    set +e
+                    echo "=== chromedriver in PATH ==="
+                    command -v chromedriver && chromedriver --version || echo "chromedriver not in PATH"
+                    echo "=== chrome version ==="
+                    (google-chrome --version || chromium --version) 2>/dev/null || echo "no chrome/chromium"
+                    echo "=== CfT reachability ==="
+                    curl -s -m 15 -o /dev/null -w "known-good-versions: HTTP %{http_code}\\n" \
+                        https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json || echo "curl known-good failed"
+                    curl -s -m 15 -o /dev/null -w "storage.googleapis: HTTP %{http_code}\\n" \
+                        https://storage.googleapis.com/chrome-for-testing-public/ || echo "curl storage failed"
+                    echo "=== existing chromedriver in caches ==="
+                    find "$HOME/.cache/selenium" "$WORKSPACE/build/se-cache" -name 'chromedriver*' 2>/dev/null | head -n 20
+                    echo "=== selenium-manager run (debug) ==="
+                    SM=$(find "$HOME/.cache/selenium" "$WORKSPACE" -type f -name 'selenium-manager' 2>/dev/null | head -n1)
+                    echo "selenium-manager: ${SM:-not found}"
+                    if [ -n "$SM" ]; then
+                        SE_CACHE_PATH="$WORKSPACE/build/se-cache" "$SM" --browser chrome --debug 2>&1 | tail -n 80
+                    fi
+                    exit 0
+                '''
+            }
+        }
+
         stage('Run UI tests') {
             steps {
                 // ./gradlew test с теми же -D, что локально и в GitHub Actions.
@@ -138,8 +167,11 @@ pipeline {
                     if (rc != 0) {
                         if (hasJUnit && hasAllureResults) {
                             // Тесты реально запускались и упали -> UNSTABLE.
-                            echo 'Tests ran and failed -> marking build UNSTABLE.'
-                            currentBuild.result = 'UNSTABLE'
+                            // unstable() красит И стадию, И сборку в жёлтый
+                            // (currentBuild.result='UNSTABLE' красит только сборку,
+                            // из-за чего стадия оставалась зелёной — это путало).
+                            echo 'Tests ran and failed -> marking stage and build UNSTABLE.'
+                            unstable("UI tests failed (Gradle exit code ${rc}); results collected.")
                         } else {
                             // Ошибка компиляции или тесты не запускались -> FAILURE.
                             echo 'No test results (compilation error or tests did not run) -> FAILURE.'

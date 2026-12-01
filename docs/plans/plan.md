@@ -1258,7 +1258,11 @@ FAILURE/UNSTABLE.
      без `-g`). Если нужная версия уже лежит в `build/allure-cli` — установка
      пропускается. Глобальный агент и другие сборки не затрагиваются
      (никакого `/opt/node/bin/allure`, никакого `EEXIST`);
-  4. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit),
+  4. `Diagnose WebDriver` — диагностика окружения агента (только чтение,
+     сборку не ломает): `chromedriver` в PATH, версия Chrome, доступность
+     CfT-эндпоинтов (`known-good-versions…`, `storage.googleapis…`), поиск
+     драйвера в кэшах и запуск `selenium-manager --browser chrome --debug`;
+  5. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit),
      изоляция кэша драйверов Selenium в `build/se-cache` через
      `SE_CACHE_PATH` (кэш сборки очищается перед прогоном; общий
      `~/.cache/selenium` агента не трогается), затем
@@ -1266,9 +1270,11 @@ FAILURE/UNSTABLE.
      с теми же `-D` (`baseUrl`, `browser`, `browserSize`, `headless`,
      `chromeArgs`); код возврата захватывается (`returnStatus: true`), затем
      по наличию `build/test-results/test` и `build/allure-results/*-result.json`
-     различаются падение тестов (→ `UNSTABLE`) и ошибка сборки/отсутствие
-     результатов (→ `error`, статус `FAILURE`);
-  5. `Generate Allure report` — `when { expression { env.HAS_ALLURE_RESULTS == 'true' } }`,
+     различаются падение тестов (→ `unstable(...)`: жёлтыми становятся и
+     стадия, и сборка) и ошибка сборки/отсутствие результатов (→ `error`,
+     статус `FAILURE`). Важно: `currentBuild.result='UNSTABLE'` красит только
+     сборку и оставляет стадию зелёной — поэтому используется `unstable()`;
+  6. `Generate Allure report` — `when { expression { env.HAS_ALLURE_RESULTS == 'true' } }`,
      команда `"$WORKSPACE/build/allure-cli/node_modules/.bin/allure" generate build/allure-results -c -o build/allure-report --name "UI Tests"`.
 - `post`:
   - `always`: `junit allowEmptyResults: true, testResults: 'build/test-results/test/*.xml'`;
