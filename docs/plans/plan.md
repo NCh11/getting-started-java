@@ -1247,9 +1247,13 @@ FAILURE/UNSTABLE.
   2. `Print toolchain versions` — фактическая печать версий `java`,
      `./gradlew --version`, `node`, `npm`, `google-chrome`/`chromium`
      (диагностика, версии не предполагаются);
-  3. `Install Allure CLI` — `npm install -g allure-commandline@2.46.2` +
-     `allure --version` (версия закреплена, не `latest`);
-  4. `Run UI tests` — `./gradlew test --no-daemon --console=plain --rerun-tasks`
+  3. `Install Allure CLI` — **идемпотентная** установка: если `allure`
+     уже есть и его версия совпадает с закреплённой `2.46.2` — шаг
+     пропускается; иначе `npm install -g --force allure-commandline@2.46.2`.
+     Это устраняет падение `npm` с `EEXIST`, когда бинарник
+     (`/opt/node/bin/allure`) уже присутствует на агенте;
+  4. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit на
+     агенте), затем `./gradlew test --no-daemon --console=plain --rerun-tasks`
      с теми же `-D` (`baseUrl`, `browser`, `browserSize`, `headless`,
      `chromeArgs`); код возврата захватывается (`returnStatus: true`), затем
      по наличию `build/test-results/test` и `build/allure-results/*-result.json`
@@ -1299,9 +1303,21 @@ FAILURE/UNSTABLE.
 | Синтаксис Jenkinsfile | парсинг Groovy 3.0.22 (`Phases.CONVERSION`) | `PARSE OK` |
 | Негативный контроль | тот же парсер на битом файле | `PARSE FAIL` (ожидаемо) |
 
-Реальный прогон пайплайна на Jenkins после добавления `Jenkinsfile` в
-репозиторий; фактические результаты (успех, падение assertion, ошибка
-компиляции, сохранение диагностики) фиксируются ниже по мере прогонов.
+### Первый прогон на Jenkins
+
+Первый прогон пайплайна на реальном агенте завершился **FAILURE**: стадия
+`Install Allure CLI` падала, т.к. `npm install -g allure-commandline` возвращал
+`EEXIST` — файл `/opt/node/bin/allure` уже существовал на агенте. Это
+цепочкой ломало и `Generate Allure report`.
+
+Исправлено в `Jenkinsfile`:
+- установка Allure сделана **идемпотентной** (проверка `allure --version` на
+  совпадение `2.46.2`; при расхождении — `npm install -g --force`);
+- добавлена страховка `chmod +x gradlew || true` перед запуском тестов.
+
+После фикса — повторный прогон; его фактические результаты фиксируются ниже.
+Результаты (успех, падение assertion, ошибка компиляции, сохранение
+диагностики) дописываются по мере прогонов.
 
 ## Ограничения и риски
 

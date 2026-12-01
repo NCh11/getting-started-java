@@ -73,9 +73,19 @@ pipeline {
             steps {
                 // Генератор отчёта — отдельный слой от JVM-адаптеров.
                 // Версия закреплена (не latest), как в GitHub Actions.
+                // Установка идемпотентна: если нужная версия уже стоит — не
+                // переустанавливаем (иначе npm падает с EEXIST на существующем
+                // /opt/node/bin/allure). При несовпадении версии — --force.
                 sh '''
-                    npm install -g allure-commandline@2.46.2
-                    allure --version
+                    set -eu
+                    WANT="2.46.2"
+                    if command -v allure >/dev/null 2>&1 && allure --version 2>/dev/null | grep -q "$WANT"; then
+                        echo "Allure CLI $WANT already installed: $(allure --version)"
+                    else
+                        echo "Installing Allure CLI $WANT"
+                        npm install -g --force "allure-commandline@${WANT}"
+                        allure --version
+                    fi
                 '''
             }
         }
@@ -85,6 +95,9 @@ pipeline {
                 // ./gradlew test с теми же -D, что локально и в GitHub Actions.
                 // Нет ретраев и continue-on-error: падение не маскируется.
                 script {
+                    // Страховка: гарантируем execute-bit на gradlew (в git 100755,
+                    // но на некоторых агентах checkout может сбросить права).
+                    sh 'chmod +x gradlew || true'
                     def chromeArgs = params.CHROME_ARGS?.toString() ?: ''
                     def testCommand = """
                         ./gradlew test --no-daemon --console=plain --rerun-tasks \
