@@ -1207,11 +1207,17 @@ FAILURE/UNSTABLE.
 - **Агент:** Linux + `sh`, JDK 17+ (для `./gradlew`; toolchain 21 скачивается
   автоматически через Foojay), установленный Google Chrome (драйвер подбирает
   Selenium Manager), `node`/`npm` для `allure-commandline`.
-- **Сетевой доступ агента:** GitHub, `services.gradle.org`, Maven Central.
+- **Сетевой доступ агента:** GitHub, `services.gradle.org`, Maven Central,
+  CfT (Chrome for Testing) для Selenium Manager.
 - **Инструменты Jenkins:** стандартные плагины Pipeline, JUnit, Timestamps
   (используются в `Jenkinsfile`).
 - **Job:** Pipeline из SCM (`https://github.com/NCh11/getting-started-java.git`,
   Script Path — `Jenkinsfile`).
+- **Изоляция от глобального Jenkins/агента:** пайплайн **не меняет** общее
+  окружение и другие сборки: Allure CLI ставится локально в
+  `build/allure-cli` (npm `--prefix`, без `-g`), кэш драйверов Selenium
+  изолирован в `build/se-cache` через `SE_CACHE_PATH` (официальная переменная
+  Selenium Manager, см. документацию). Общий `~/.cache/selenium` не трогается.
 
 ## Согласованные решения (до реализации)
 
@@ -1247,20 +1253,23 @@ FAILURE/UNSTABLE.
   2. `Print toolchain versions` — фактическая печать версий `java`,
      `./gradlew --version`, `node`, `npm`, `google-chrome`/`chromium`
      (диагностика, версии не предполагаются);
-  3. `Install Allure CLI` — **идемпотентная** установка: если `allure`
-     уже есть и его версия совпадает с закреплённой `2.46.2` — шаг
-     пропускается; иначе `npm install -g --force allure-commandline@2.46.2`.
-     Это устраняет падение `npm` с `EEXIST`, когда бинарник
-     (`/opt/node/bin/allure`) уже присутствует на агенте;
-  4. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit на
-     агенте), затем `./gradlew test --no-daemon --console=plain --rerun-tasks`
+  3. `Install Allure CLI` — установка **локально в workspace**
+     (`npm install --prefix "$WORKSPACE/build/allure-cli" allure-commandline@2.46.2`,
+     без `-g`). Если нужная версия уже лежит в `build/allure-cli` — установка
+     пропускается. Глобальный агент и другие сборки не затрагиваются
+     (никакого `/opt/node/bin/allure`, никакого `EEXIST`);
+  4. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit),
+     изоляция кэша драйверов Selenium в `build/se-cache` через
+     `SE_CACHE_PATH` (кэш сборки очищается перед прогоном; общий
+     `~/.cache/selenium` агента не трогается), затем
+     `./gradlew test --no-daemon --console=plain --rerun-tasks`
      с теми же `-D` (`baseUrl`, `browser`, `browserSize`, `headless`,
      `chromeArgs`); код возврата захватывается (`returnStatus: true`), затем
      по наличию `build/test-results/test` и `build/allure-results/*-result.json`
      различаются падение тестов (→ `UNSTABLE`) и ошибка сборки/отсутствие
      результатов (→ `error`, статус `FAILURE`);
   5. `Generate Allure report` — `when { expression { env.HAS_ALLURE_RESULTS == 'true' } }`,
-     команда `allure generate build/allure-results -c -o build/allure-report --name "UI Tests"`.
+     команда `"$WORKSPACE/build/allure-cli/node_modules/.bin/allure" generate build/allure-results -c -o build/allure-report --name "UI Tests"`.
 - `post`:
   - `always`: `junit allowEmptyResults: true, testResults: 'build/test-results/test/*.xml'`;
     `archiveArtifacts` для `allure-results`/`allure-report`/`test-results`;
@@ -1303,21 +1312,37 @@ FAILURE/UNSTABLE.
 | Синтаксис Jenkinsfile | парсинг Groovy 3.0.22 (`Phases.CONVERSION`) | `PARSE OK` |
 | Негативный контроль | тот же парсер на битом файле | `PARSE FAIL` (ожидаемо) |
 
-### Первый прогон на Jenkins
+### Прогоны на Jenkins (итерации)
 
-Первый прогон пайплайна на реальном агенте завершился **FAILURE**: стадия
-`Install Allure CLI` падала, т.к. `npm install -g allure-commandline` возвращал
-`EEXIST` — файл `/opt/node/bin/allure` уже существовал на агенте. Это
-цепочкой ломало и `Generate Allure report`.
+**Итерация 1 — FAILURE (проблема установки Allure).** Стадия `Install Allure CLI`
+падала: `npm install -g allure-commandline` возвращал `EEXIST` — файл
+`/opt/node/bin/allure` уже существовал на агенте. Это ломало и
+`Generate Allure report`.
 
-Исправлено в `Jenkinsfile`:
-- установка Allure сделана **идемпотентной** (проверка `allure --version` на
-  совпадение `2.46.2`; при расхождении — `npm install -g --force`);
-- добавлена страховка `chmod +x gradlew || true` перед запуском тестов.
+**Итерация 2 — UNSTABLE, все 3 теста `broken`.** После правки установки сборка
+пошла дальше, но все 3 теста в Allure — `broken` (не `failed`), т.е. **исключения**,
+а не провал assertions; прогон был очень долгим. Причина из `statusDetails`:
 
-После фикса — повторный прогон; его фактические результаты фиксируются ниже.
-Результаты (успех, падение assertion, ошибка компиляции, сохранение
-диагностики) дописываются по мере прогонов.
+```
+org.openqa.selenium.SessionNotCreatedException: Could not start a new session.
+Cannot run program "/root/.cache/selenium/chromedriver/linux64/158.0.8127.88/chromedriver":
+Exec failed, error: 2 (No such file or directory)
+```
+
+То есть Selenium Manager взял «подсказку» о chromedriver из общего кэша
+`/root/.cache/selenium`, но самого файла там нет (битый/недокачанный кэш) —
+браузер не стартует. Тот же код в GitHub Actions зелёный (там чистый runner).
+
+**Исправления в `Jenkinsfile` (итерация 3):**
+- Allure ставится **локально в workspace** (`npm --prefix build/allure-cli`, без `-g`) —
+  глобальное окружение агента не меняется;
+- кэш драйверов Selenium **изолирован** в `build/se-cache` через `SE_CACHE_PATH`
+  (официальная переменная Selenium Manager); перед прогоном чистится только
+  кэш сборки, общий `~/.cache/selenium` не трогается;
+- `chmod +x gradlew || true` — страховка execute-bit.
+
+После этих правок — повторный прогон; результаты фиксируются ниже
+(успех, падение assertion → UNSTABLE, ошибка сборки → FAILURE).
 
 ## Ограничения и риски
 
@@ -1330,9 +1355,14 @@ FAILURE/UNSTABLE.
   CLI `allure-commandline@2.46.2` (как в GitHub Actions), чтобы не зависеть
   от совместимости плагина.
 - **`--no-sandbox` не переносится** в Jenkins по умолчанию — параметр
-  `CHROME_ARGS` пуст, включается только при необходимости на конкретном агенте.
+  `CHROME_ARGS` пуст, включается только при необходимости на конкретном агенте
+  (это компромисс конкретного runner, не универсальная настройка).
 - **Telegram-уведомления в Jenkins отсутствуют** — они отправляются только
   из GitHub Actions (фаза 6); Jenkins такой шаг не содержит.
+- **Изоляция окружения:** пайплайн не устанавливает плагины Jenkins и не меняет
+  глобальные инструменты/кэши агента. Allure и кэш Selenium живут в workspace
+  сборки (`build/`), поэтому не влияют на другие пайплайны. При переезде на
+  эфемерный агент эти шаги остаются корректными.
 - Остальные ограничения (внешняя зависимость от github.com, CDP mismatch,
   версии Allure-слоёв) унаследованы из фаз 2–6.
 

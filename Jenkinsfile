@@ -73,19 +73,20 @@ pipeline {
             steps {
                 // Генератор отчёта — отдельный слой от JVM-адаптеров.
                 // Версия закреплена (не latest), как в GitHub Actions.
-                // Установка идемпотентна: если нужная версия уже стоит — не
-                // переустанавливаем (иначе npm падает с EEXIST на существующем
-                // /opt/node/bin/allure). При несовпадении версии — --force.
+                // Устанавливаем ЛОКАЛЬНО в build/ (npm --prefix, без -g):
+                // глобальный агент и другие сборки Jenkins не затрагиваются.
                 sh '''
                     set -eu
                     WANT="2.46.2"
-                    if command -v allure >/dev/null 2>&1 && allure --version 2>/dev/null | grep -q "$WANT"; then
-                        echo "Allure CLI $WANT already installed: $(allure --version)"
+                    PREFIX="$WORKSPACE/build/allure-cli"
+                    BIN="$PREFIX/node_modules/.bin"
+                    if [ -x "$BIN/allure" ] && "$BIN/allure" --version 2>/dev/null | grep -q "$WANT"; then
+                        echo "Allure CLI $WANT already present in workspace build/"
                     else
-                        echo "Installing Allure CLI $WANT"
-                        npm install -g --force "allure-commandline@${WANT}"
-                        allure --version
+                        echo "Installing Allure CLI $WANT into workspace build/ (local, not global)"
+                        npm install --prefix "$PREFIX" "allure-commandline@${WANT}"
                     fi
+                    "$BIN/allure" --version
                 '''
             }
         }
@@ -98,8 +99,20 @@ pipeline {
                     // Страховка: гарантируем execute-bit на gradlew (в git 100755,
                     // но на некоторых агентах checkout может сбросить права).
                     sh 'chmod +x gradlew || true'
+                    // Selenium Manager: изолируем кэш драйверов в build/ через
+                    // официальную переменную SE_CACHE_PATH (см. документацию
+                    // Selenium Manager). Общий ~/.cache/selenium агента НЕ трогаем.
+                    // Чистим только собственный кэш сборки (битый chromedriver
+                    // давал SessionNotCreatedException).
+                    sh '''
+                        export SE_CACHE_PATH="$WORKSPACE/build/se-cache"
+                        rm -rf "$SE_CACHE_PATH" || true
+                        echo "SE_CACHE_PATH=$SE_CACHE_PATH"
+                        echo "Chrome: $(google-chrome --version 2>/dev/null || echo 'not found')"
+                    '''
                     def chromeArgs = params.CHROME_ARGS?.toString() ?: ''
                     def testCommand = """
+                        export SE_CACHE_PATH="\$WORKSPACE/build/se-cache"
                         ./gradlew test --no-daemon --console=plain --rerun-tasks \
                           "-DbaseUrl=${params.BASE_URL}" \
                           "-Dbrowser=${params.BROWSER}" \
@@ -143,7 +156,8 @@ pipeline {
             }
             steps {
                 sh '''
-                    allure generate build/allure-results -c -o build/allure-report --name "UI Tests"
+                    BIN="$WORKSPACE/build/allure-cli/node_modules/.bin"
+                    "$BIN/allure" generate build/allure-results -c -o build/allure-report --name "UI Tests"
                     echo "Allure report generated in build/allure-report"
                 '''
             }
