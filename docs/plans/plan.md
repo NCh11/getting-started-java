@@ -15,7 +15,7 @@
 | 4 | Allure-отчёты | ✅ выполнено |
 | 5 | GitHub Actions | ✅ выполнено |
 | 6 | Telegram-уведомления | ✅ выполнено |
-| 7 | Jenkins Pipeline | 🟡 Jenkins настроен, пайплайн готов (первые прогоны — в работе) |
+| 7 | Jenkins Pipeline | ✅ выполнено (реальный Jenkins: success, UNSTABLE, FAILURE проверены) |
 | 8 | Финал — mini-review | ⏳ не начат |
 
 ---
@@ -1192,9 +1192,10 @@ fixtures) после подтверждения успеха удалены из
 
 ## Фаза 7 — Jenkins Pipeline
 
-Статус: **🟡 Jenkins настроен, пайплайн готов** (`Jenkinsfile` добавлен,
-статическая проверка синтаксиса пройдена; результаты реальных прогонов
-фиксируются в этом разделе по мере выполнения).
+Статус: **выполнено** (проверено на реальном Jenkins: зелёный прогон —
+SUCCESS, падение assertion — UNSTABLE, ошибка компиляции — FAILURE после
+исправления бага с устаревшими результатами; диагностика при падениях
+сохраняется).
 
 Цель фазы: те же тесты и отчёт на Jenkins — `Jenkinsfile` с теми же командами
 wrapper и генерации отчёта, что локально и в GitHub Actions, публикация
@@ -1203,16 +1204,23 @@ FAILURE/UNSTABLE.
 
 ## Окружение
 
-- **Jenkins:** внешний инстанс, доступ к нему получен до начала работ.
-- **Агент:** Linux + `sh`, JDK 17+ (для `./gradlew`; toolchain 21 скачивается
-  автоматически через Foojay), установленный Google Chrome (драйвер подбирает
-  Selenium Manager), `node`/`npm` для `allure-commandline`.
+- **Jenkins:** для сквозной проверки поднят **локальный** Jenkins в Docker
+  (образ на базе `jenkins/jenkins:lts-jdk21` + Node.js 20 + `google-chrome-stable`
+  + плагины Pipeline/JUnit/Timestamps/Git/Configuration-as-Code). Это внешний
+  по отношению к репозиторию стенд — Docker-файлы и скрипты запуска в git
+  **не коммитились** (использовались только локально).
+- **Агент:** Linux (контейнер) + `sh`, работа под `root` (uid=0) — проверен
+  именно «root-агент», для которого нужен `--no-sandbox`; JDK 21 (launcher),
+  toolchain 21 берётся из образа; системный `google-chrome-stable` (драйвер
+  подбирает Selenium Manager); `node`/`npm` для `allure-commandline`.
 - **Сетевой доступ агента:** GitHub, `services.gradle.org`, Maven Central,
   CfT (Chrome for Testing) для Selenium Manager.
 - **Инструменты Jenkins:** стандартные плагины Pipeline, JUnit, Timestamps
   (используются в `Jenkinsfile`).
-- **Job:** Pipeline из SCM (`https://github.com/NCh11/getting-started-java.git`,
-  Script Path — `Jenkinsfile`).
+- **Job:** Pipeline из SCM. Для локальной проверки без пуша репозиторий
+  монтировался в контейнер, job брал SCM `file:///src/.git` (ветка
+  `dev_phases`, Script Path — `Jenkinsfile`). В боевом варианте достаточно
+  указать URL `https://github.com/NCh11/getting-started-java.git`.
 - **Изоляция от глобального Jenkins/агента:** пайплайн **не меняет** общее
   окружение и другие сборки: Allure CLI ставится локально в
   `build/allure-cli` (npm `--prefix`, без `-g`), кэш драйверов Selenium
@@ -1250,31 +1258,37 @@ FAILURE/UNSTABLE.
   `BROWSER_SIZE`, `HEADLESS`, `CHROME_ARGS`).
 - `stages`:
   1. `Checkout` — `checkout scm`;
-  2. `Print toolchain versions` — фактическая печать версий `java`,
+  2. `Print versions` — печать `uid`/user, `java -version`,
      `./gradlew --version`, `node`, `npm`, `google-chrome`/`chromium`
-     (диагностика, версии не предполагаются);
+     (диагностика; версии не предполагаются). По `uid` видно, root ли агент;
   3. `Install Allure CLI` — установка **локально в workspace**
      (`npm install --prefix "$WORKSPACE/build/allure-cli" allure-commandline@2.46.2`,
      без `-g`). Если нужная версия уже лежит в `build/allure-cli` — установка
      пропускается. Глобальный агент и другие сборки не затрагиваются
      (никакого `/opt/node/bin/allure`, никакого `EEXIST`);
-  4. `Diagnose WebDriver` — диагностика окружения агента (только чтение,
-     сборку не ломает): `chromedriver` в PATH, версия Chrome, доступность
-     CfT-эндпоинтов (`known-good-versions…`, `storage.googleapis…`), поиск
-     драйвера в кэшах и запуск `selenium-manager --browser chrome --debug`;
+  4. `Verify browser` — вычисляет `EFFECTIVE_CHROME_ARGS`: берёт `CHROME_ARGS`
+     и **только если `id -u` == 0**, добавляет `--no-sandbox` (иначе Chrome под
+     root не стартует; флаг в логах). Дополнительно best-effort прогревает
+     изолированный кэш `build/se-cache` (`selenium-manager --browser chrome`)
+     и, если Chrome уже в кэше, делает дымовой запуск (`--headless=new
+     --dump-dom about:blank`) — доказательство, что браузер стартует;
   5. `Run UI tests` — `chmod +x gradlew || true` (страховка execute-bit),
      изоляция кэша драйверов Selenium в `build/se-cache` через
      `SE_CACHE_PATH` (кэш **не очищается**: Selenium Manager переиспользует
      уже скачанные Chrome/драйвер; общий `~/.cache/selenium` агента не
-     трогается), `chmod +x` на найденный `chromedriver`, затем
-     `./gradlew test --no-daemon --console=plain --rerun-tasks`
-     с теми же `-D` (`baseUrl`, `browser`, `browserSize`, `headless`,
-     `chromeArgs`); код возврата захватывается (`returnStatus: true`), затем
-     по наличию `build/test-results/test` и `build/allure-results/*-result.json`
-     различаются падение тестов (→ `unstable(...)`: жёлтыми становятся и
-     стадия, и сборка) и ошибка сборки/отсутствие результатов (→ `error`,
-     статус `FAILURE`). Важно: `currentBuild.result='UNSTABLE'` красит только
-     сборку и оставляет стадию зелёной — поэтому используется `unstable()`;
+     трогается), `chmod +x` на найденный `chromedriver`, **очистка старых
+     результатов** (`rm -rf build/test-results build/allure-results
+     build/allure-report` — чтобы ошибка компиляции не подхватила результаты
+     прошлого прогона), затем `./gradlew test --no-daemon --console=plain
+     --rerun-tasks` с теми же `-D` (`baseUrl`, `browser`, `browserSize`,
+     `headless`, `chromeargs=EFFECTIVE_CHROME_ARGS`); код возврата
+     захватывается (`returnStatus: true`), наличие результатов проверяется
+     по **файлам** (`ls build/test-results/test/*.xml`,
+     `ls build/allure-results/*-result.json`), затем различаются падение
+     тестов (→ `unstable(...)`: жёлтыми становятся и стадия, и сборка) и
+     ошибка сборки/отсутствие результатов (→ `error`, статус `FAILURE`).
+     Важно: `currentBuild.result='UNSTABLE'` красит только сборку и
+     оставляет стадию зелёной — поэтому используется `unstable()`;
   6. `Generate Allure report` — `when { expression { env.HAS_ALLURE_RESULTS == 'true' } }`,
      команда `"$WORKSPACE/build/allure-cli/node_modules/.bin/allure" generate build/allure-results -c -o build/allure-report --name "UI Tests"`.
 - `post`:
@@ -1301,9 +1315,9 @@ FAILURE/UNSTABLE.
   временно подставлен заведомо битый Jenkinsfile →
   `PARSE FAIL: MultipleCompilationErrorsException: Unexpected input: '{'`;
   исходный файл восстановлен, повторный прогон → `PARSE OK`.
-- Временные файлы проверки удалены; в изменениях фазы 7 — только новый
-  `Jenkinsfile` (скрипт `scripts/notify_telegram.py` не меняется относительно
-  фазы 6).
+- Временные файлы проверки удалены; в изменениях фазы 7 — `Jenkinsfile`
+  и этот раздел документации (скрипт `scripts/notify_telegram.py` не меняется
+  относительно фазы 6; Docker-стенд локальный, в git не попал).
 
 ### Untouched GitHub-уведомления (фаза 6)
 
@@ -1369,8 +1383,45 @@ Exec failed, error: 2 (No such file or directory)
 - `chmod +x` на найденный `chromedriver` как страховка execute-bit;
 - всё по-прежнему изолировано в workspace, общий `~/.cache/selenium` не трогаем.
 
-После этого — повторный прогон; результаты фиксируются ниже
-(успех, падение assertion → UNSTABLE, ошибка сборки → FAILURE).
+**Итерация 6 — сквозная проверка на реальном Jenkins (локальный Docker).**
+Для проверки без пуша поднят локальный Jenkins в Docker (см. «Окружение»),
+job `ui-tests` из SCM `file:///src/.git`. Итоги прогонов:
+
+- **Build #2 — SUCCESS.** `uid=0 user=root`, лог: `Root agent detected:
+  enabling --no-sandbox for Chrome`, `Effective Chrome args: '--no-sandbox'`.
+  Версии из лога: OpenJDK **21.0.13.1** (Temurin), **Google Chrome 158.0.8127.88**,
+  Node **v20.20.2**, npm **10.8.2**, Allure CLI **2.46.2**. `./gradlew test`
+  → `BUILD SUCCESSFUL`; JUnit опубликован (`total pass=3 fail=0 skip=0`);
+  Allure-отчёт сгенерирован; `Finished: SUCCESS`.
+
+- **Build #3 — UNSTABLE (падение assertion).** Временно сломан assertion
+  (`shouldHaveResult("THIS_MUST_NOT_EXIST_123")`). Лог: `SearchTests >
+  successfulSearchTest() FAILED` (`ElementShould`), `Gradle exit code: 1`,
+  но JUnit XML и allure-results есть → `Tests ran and failed -> marking stage
+  and build UNSTABLE`, Allure-отчёт всё равно сгенерирован, `Finished: UNSTABLE`.
+  JUnit: `pass=2 fail=1 skip=0`. Падение не замаскировано, диагностика сохранена.
+
+- **Build #4 — обнаружен БАГ.** Тот же job, но с ошибкой компиляции
+  (`thisDoesNotExist()`), после временной правки. Ожидался FAILURE, а получился
+  **UNSTABLE**: старые `build/test-results/*.xml` и `build/allure-results/*.json`
+  от build #3 остались в workspace (volume переживает пересборки), и проверка
+  «результаты есть» приняла их за результаты нового прогона. Урок:
+  «наличие файлов» ≠ «тесты только что запускались».
+
+- **Фикс бага (в `Jenkinsfile`):** перед `./gradlew test` добавлено
+  `rm -rf build/test-results build/allure-results build/allure-report`
+  (чистим только результаты, кэши `se-cache`/`allure-cli` не трогаем).
+
+- **Build #5 — FAILURE (ошибка компиляции), после фикса.** Лог:
+  `> Task :compileTestJava FAILED` (`error: cannot find symbol`),
+  `Gradle exit code: 1`, `ls build/test-results/.../*.xml` — пусто,
+  `No test results (compilation error or tests did not run) -> FAILURE`,
+  стадия `Generate Allure report` — `skipped`, `Finished: FAILURE`.
+  Отчёт не генерируется, «0 тестов» успехом не считается.
+
+По итогу все три сценария (SUCCESS / UNSTABLE / FAILURE) подтверждены
+реальными прогонами, а найденный на build #4 баг исправлен и перепроверен
+на build #5.
 
 ## Ограничения и риски
 
@@ -1409,6 +1460,7 @@ Exec failed, error: 2 (No such file or directory)
 - Синтаксис `Jenkinsfile` проверен — **выполнено**.
 - Telegram-уведомления остаются только в GitHub Actions; Jenkins их не
   отправляет — **выполнено**.
-- Проверка на реальном агенте (успех, падение assertion, ошибка компиляции,
-  сохранение диагностики) — выполняется запуском пайплайна на Jenkins;
-  результаты фиксируются в этом разделе.
+- Проверка на реальном агенте: успех (build #2), падение assertion
+  (build #3 → UNSTABLE), ошибка компиляции (build #5 → FAILURE), сохранение
+  диагностики — **выполнено**. По ходу проверки найден и исправлен баг с
+  устаревшими результатами (build #4), фикс подтверждён на build #5.

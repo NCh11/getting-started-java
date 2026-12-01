@@ -1,28 +1,34 @@
 // Декларативный Jenkins pipeline для UI-тестов (Selenide + Allure).
 //
 // Те же команды, что локально и в GitHub Actions:
-//   ./gradlew test ...   -> JUnit XML + Allure results
-//   allure generate ...   -> HTML-отчёт
+//   ./gradlew test ...    -> JUnit XML + Allure results
+//   allure generate ...    -> HTML-отчёт
 //
 // Окружение (см. docs/plans/plan.md, фаза 7):
-//   - агент Linux с label 'ui-tests' (если другого нет — agent any);
-//   - JDK 17+ для запуска wrapper (toolchain сам скачает JDK 21 через Foojay);
-//   - установленный Chrome и node/npm на агенте.
+//   - агент Linux + sh (часто под root) и JDK 17+ для запуска wrapper
+//     (toolchain 21 скачивается через Foojay при первой сборке);
+//   - node/npm для allure-commandline@2.46.2;
+//   - Chrome на агенте может отсутствовать — Selenium Manager скачает
+//     Chrome for Testing + chromedriver в ИЗОЛИРОВАННЫЙ кэш build/se-cache
+//     (переменная SE_CACHE_PATH), не трогая общий ~/.cache/selenium.
 //
-// Telegram-уведомления здесь НЕ отправляются: они остаются только в GitHub Actions.
+// Браузер под root: Chrome не стартует под root без --no-sandbox. Параметр
+// CHROME_ARGS по умолчанию пуст (не размазываем компромисс), а флаг
+// --no-sandbox добавляется УСЛОВНО и ТОЛЬКО при uid=0, с записью в лог.
+// На не-root агенте флаг не добавляется.
 //
 // Семантика статусов:
-//   - упали assertions, но JUnit XML есть   -> UNSTABLE (жёлтый);
-//   - ошибка сборки / тесты не запускались    -> FAILURE (красный);
-//   - всё зелёное                             -> SUCCESS.
-// «0 тестов» успехом не считается.
+//   - упали assertions, но есть JUnit XML + Allure results -> UNSTABLE (жёлтый);
+//   - ошибка сборки / тесты не запускались / нет результатов -> FAILURE (красный).
+// «0 тестов» успехом не считается. Ретраев и continue-on-error нет.
+//
+// Telegram-уведомления в Jenkins НЕ отправляются: только GitHub Actions (фаза 6).
 
 pipeline {
     agent any
 
     options {
         timestamps()
-        // Не затираем диагностику старых сборок.
         buildDiscarder(logRotator(numToKeepStr: '20'))
         // Не даём «зависшему» браузеру держать сборку бесконечно.
         timeout(time: 30, unit: 'MINUTES')
@@ -37,15 +43,14 @@ pipeline {
                description: 'Browser window size (e.g. 1366x768)')
         booleanParam(name: 'HEADLESS', defaultValue: true,
                      description: 'Run browser headless')
-        // ВАЖНО: по умолчанию пусто. --no-sandbox — компромисс конкретного
-        // runner (как в GitHub Actions); не переносим его как универсальную
-        // настройку. На агенте без sandbox-ограничений оставляйте пусто.
+        // По умолчанию ПУСТО. --no-sandbox добавляется автоматически только
+        // при запуске под root (см. стадию Verify browser). Здесь можно
+        // указать дополнительные аргументы (через запятую), если нужно.
         string(name: 'CHROME_ARGS', defaultValue: '',
-               description: 'Chrome arguments (comma-separated). Leave empty unless agent needs it.')
+               description: 'Extra Chrome arguments (comma-separated). Usually empty.')
     }
 
     environment {
-        // Флаг наличия собранного Allure-отчёта (нужен в post всегда()).
         ALLURE_REPORT_DIR = 'build/allure-report'
     }
 
@@ -56,15 +61,22 @@ pipeline {
             }
         }
 
-        stage('Print toolchain versions') {
+        stage('Print versions') {
             steps {
                 sh '''
-                    set -x
+                    set +e
+                    echo "=== identity ==="
+                    echo "uid=$(id -u) user=$(id -un)"
+                    echo "=== java ==="
                     java -version 2>&1 || echo "java not found"
-                    ./gradlew --version --console=plain || true
+                    echo "=== gradle wrapper ==="
+                    ./gradlew --version --console=plain 2>&1 | head -n 15 || echo "gradlew --version failed"
+                    echo "=== node/npm ==="
                     node --version 2>/dev/null || echo "node not found"
                     npm --version 2>/dev/null || echo "npm not found"
-                    (google-chrome --version 2>/dev/null || chromium --version 2>/dev/null || echo "no chrome/chromium on PATH")
+                    echo "=== system chrome ==="
+                    (google-chrome --version || chromium --version || chromium-browser --version) 2>/dev/null || echo "no system chrome (Selenium Manager will provision Chrome for Testing)"
+                    exit 0
                 '''
             }
         }
@@ -72,9 +84,8 @@ pipeline {
         stage('Install Allure CLI') {
             steps {
                 // Генератор отчёта — отдельный слой от JVM-адаптеров.
-                // Версия закреплена (не latest), как в GitHub Actions.
-                // Устанавливаем ЛОКАЛЬНО в build/ (npm --prefix, без -g):
-                // глобальный агент и другие сборки Jenkins не затрагиваются.
+                // Версия закреплена (не latest), ставим ЛОКАЛЬНО в build/ (npm --prefix,
+                // без -g): глобальный агент и другие сборки Jenkins не затрагиваются.
                 sh '''
                     set -eu
                     WANT="2.46.2"
@@ -91,80 +102,94 @@ pipeline {
             }
         }
 
-        stage('Diagnose WebDriver') {
+        stage('Verify browser') {
             steps {
-                // Диагностика окружения агента (не ломает сборку): есть ли
-                // chromedriver в PATH, доступны ли CfT-эндпоинты и что
-                // сообщает selenium-manager при попытке получить драйвер.
+                // 1) Вычисляем эффективные аргументы Chrome: базовые из параметра
+                //    + --no-sandbox ТОЛЬКО под root (иначе Chrome не стартует).
+                // 2) Best-effort предзагрузка Chrome for Testing в изолированный кэш.
+                // 3) Если Chrome уже в кэше — дымовой запуск, доказывающий старт.
+                script {
+                    def uid = sh(script: 'id -u', returnStdout: true).trim()
+                    def rawArgs = (params.CHROME_ARGS ?: '').toString().trim()
+                    def argList = rawArgs ? rawArgs.split('[,;]+').collect { it.trim() }.findAll { it } : []
+                    if (uid == '0' && !argList.contains('--no-sandbox')) {
+                        echo 'Root agent detected: enabling --no-sandbox for Chrome (CI-only compromise for this agent).'
+                        argList << '--no-sandbox'
+                    }
+                    env.EFFECTIVE_CHROME_ARGS = argList.join(',')
+                    echo "Effective Chrome args: '${env.EFFECTIVE_CHROME_ARGS}'"
+                }
                 sh '''
-                    set +e
-                    echo "=== chromedriver in PATH ==="
-                    command -v chromedriver && chromedriver --version || echo "chromedriver not in PATH"
-                    echo "=== chrome version ==="
-                    (google-chrome --version || chromium --version) 2>/dev/null || echo "no chrome/chromium"
-                    echo "=== CfT reachability ==="
-                    curl -s -m 15 -o /dev/null -w "known-good-versions: HTTP %{http_code}\\n" \
-                        https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json || echo "curl known-good failed"
-                    curl -s -m 15 -o /dev/null -w "storage.googleapis: HTTP %{http_code}\\n" \
-                        https://storage.googleapis.com/chrome-for-testing-public/ || echo "curl storage failed"
-                    echo "=== existing chromedriver in caches ==="
-                    find "$HOME/.cache/selenium" "$WORKSPACE/build/se-cache" -name 'chromedriver*' 2>/dev/null | head -n 20
-                    echo "=== selenium-manager run (debug) ==="
+                    set -eu
+                    export SE_CACHE_PATH="$WORKSPACE/build/se-cache"
+                    mkdir -p "$SE_CACHE_PATH"
+                    chmod +x gradlew || true
+
+                    echo "=== effective chrome args ==="
+                    echo "${EFFECTIVE_CHROME_ARGS:-<empty>}"
+
+                    # Best-effort: если selenium-manager уже распакован — предзагружаем
+                    # браузер/драйвер в изолированный кэш, чтобы тесты не качали всё заново.
                     SM=$(find "$HOME/.cache/selenium" "$WORKSPACE" -type f -name 'selenium-manager' 2>/dev/null | head -n1)
-                    echo "selenium-manager: ${SM:-not found}"
                     if [ -n "$SM" ]; then
-                        SE_CACHE_PATH="$WORKSPACE/build/se-cache" "$SM" --browser chrome --debug 2>&1 | tail -n 80
+                        echo "selenium-manager: $SM"
+                        SE_CACHE_PATH="$SE_CACHE_PATH" "$SM" --browser chrome --debug 2>&1 | tail -n 15 || true
+                    else
+                        echo "selenium-manager not found yet; Chrome for Testing will be provisioned during tests"
                     fi
-                    exit 0
+
+                    # Дымовой запуск, только если Chrome уже в изолированном кэше.
+                    CHROME=$(find "$SE_CACHE_PATH" -type f -path '*chrome/linux64*' -name chrome 2>/dev/null | head -n1)
+                    if [ -n "$CHROME" ]; then
+                        echo "Smoke-launching cached Chrome: $CHROME"
+                        ARGS_SPACES=$(echo "${EFFECTIVE_CHROME_ARGS:-}" | tr ',' ' ')
+                        # shellcheck disable=SC2086
+                        "$CHROME" --headless=new --disable-gpu --dump-dom about:blank $ARGS_SPACES >/dev/null
+                        echo "Chrome smoke launch OK"
+                    else
+                        echo "No cached Chrome yet (first run); Selenium Manager provisions it during tests"
+                    fi
                 '''
             }
         }
 
         stage('Run UI tests') {
             steps {
-                // ./gradlew test с теми же -D, что локально и в GitHub Actions.
-                // Нет ретраев и continue-on-error: падение не маскируется.
                 script {
-                    // Страховка: гарантируем execute-bit на gradlew (в git 100755,
-                    // но на некоторых агентах checkout может сбросить права).
                     sh 'chmod +x gradlew || true'
-                    // Selenium Manager: кэш драйверов/браузера изолирован в
-                    // build/se-cache через официальную переменную SE_CACHE_PATH.
-                    // Общий ~/.cache/selenium агента НЕ трогаем.
-                    // ВАЖНО: кэш НЕ чистим — Selenium Manager переиспользует уже
-                    // скачанные Chrome/драйвер (на агенте Chrome в системе не
-                    // установлен, менеджер качает Chrome for Testing в кэш).
-                    // Ранее rm -rf кэша удалял драйвер перед тестами ->
-                    // "Cannot run program chromedriver: error: 2".
-                    sh '''
-                        export SE_CACHE_PATH="$WORKSPACE/build/se-cache"
-                        mkdir -p "$SE_CACHE_PATH"
-                        echo "SE_CACHE_PATH=$SE_CACHE_PATH"
-                        # Гарантируем execute-bit на уже скачанном драйвере (если есть).
-                        find "$SE_CACHE_PATH" -type f -name chromedriver -exec chmod +x {} + 2>/dev/null || true
-                        echo "Chrome in PATH: $(google-chrome --version 2>/dev/null || echo 'not installed (Selenium Manager uses cached Chrome for Testing)')"
-                    '''
-                    def chromeArgs = params.CHROME_ARGS?.toString() ?: ''
+                    // SE_CACHE_PATH изолирует кэш драйверов/браузера в build/se-cache.
+                    // Кэш НЕ чистим — Selenium Manager переиспользует уже скачанные
+                    // Chrome/драйвер. Общий ~/.cache/selenium агента не трогаем.
                     def testCommand = """
                         export SE_CACHE_PATH="\$WORKSPACE/build/se-cache"
-                        ./gradlew test --no-daemon --console=plain --rerun-tasks \
-                          "-DbaseUrl=${params.BASE_URL}" \
-                          "-Dbrowser=${params.BROWSER}" \
-                          "-DbrowserSize=${params.BROWSER_SIZE}" \
-                          "-Dheadless=${params.HEADLESS}" \
-                          "-DchromeArgs=${chromeArgs}"
+                        mkdir -p "\$SE_CACHE_PATH"
+                        find "\$SE_CACHE_PATH" -type f -name chromedriver -exec chmod +x {} + 2>/dev/null || true
+                        # Чистим результаты ПРЕДЫДУЩИХ прогонов в этом workspace, иначе
+                        # ошибка компиляции (тесты не запускались) увидит старые JUnit XML
+                        # и Allure results и будет ошибочно принята за падение тестов.
+                        # Кэши build/se-cache и build/allure-cli НЕ трогаем.
+                        rm -rf build/test-results build/allure-results build/allure-report
+                        ./gradlew test --no-daemon --console=plain --rerun-tasks \\
+                          "-DbaseUrl=${params.BASE_URL}" \\
+                          "-Dbrowser=${params.BROWSER}" \\
+                          "-DbrowserSize=${params.BROWSER_SIZE}" \\
+                          "-Dheadless=${params.HEADLESS}" \\
+                          "-DchromeArgs=${env.EFFECTIVE_CHROME_ARGS}"
                     """
 
-                    // Захватываем код возврата так, чтобы успеть отличить
-                    // падение тестов от ошибки сборки.
+                    // Захватываем код возврата, чтобы отличить падение тестов от ошибки сборки.
                     def rc = sh(script: testCommand, returnStatus: true)
                     echo "Gradle exit code: ${rc}"
 
-                    def hasJUnit = fileExists('build/test-results/test')
+                    // Надёжное определение результатов: наличие файлов, а не каталога.
+                    def hasJUnit = (sh(
+                        script: 'ls build/test-results/test/*.xml 2>/dev/null | head -n1',
+                        returnStdout: true
+                    ) ?: '').trim() != ''
                     def hasAllureResults = (sh(
                         script: 'ls build/allure-results/*-result.json 2>/dev/null | head -n1',
                         returnStdout: true
-                    ) ?: '').trim()
+                    ) ?: '').trim() != ''
 
                     env.HAS_JUNIT = hasJUnit ? 'true' : 'false'
                     env.HAS_ALLURE_RESULTS = hasAllureResults ? 'true' : 'false'
@@ -172,13 +197,11 @@ pipeline {
                     if (rc != 0) {
                         if (hasJUnit && hasAllureResults) {
                             // Тесты реально запускались и упали -> UNSTABLE.
-                            // unstable() красит И стадию, И сборку в жёлтый
-                            // (currentBuild.result='UNSTABLE' красит только сборку,
-                            // из-за чего стадия оставалась зелёной — это путало).
+                            // unstable() красит и стадию, и сборку в жёлтый.
                             echo 'Tests ran and failed -> marking stage and build UNSTABLE.'
                             unstable("UI tests failed (Gradle exit code ${rc}); results collected.")
                         } else {
-                            // Ошибка компиляции или тесты не запускались -> FAILURE.
+                            // Ошибка компиляции/тесты не запускались -> FAILURE.
                             echo 'No test results (compilation error or tests did not run) -> FAILURE.'
                             error "UI tests did not produce results (Gradle exit code ${rc})."
                         }
@@ -203,11 +226,10 @@ pipeline {
 
     post {
         always {
-            // Публикация JUnit XML (если есть). Порог не обнуляем:
-            // упавшие тесты дают UNSTABLE, а не «зелёный».
+            // Публикация JUnit XML (если есть). Упавшие тесты дают UNSTABLE, не «зелёный».
             junit allowEmptyResults: true, testResults: 'build/test-results/test/*.xml'
 
-            // Сохраняем диагностику при любом исходе (не коммитим — только архив сборки).
+            // Сохраняем диагностику при любом исходе (только архив сборки, не в git).
             archiveArtifacts allowEmptyArchive: true,
                 artifacts: 'build/allure-results/**, build/allure-report/**, build/test-results/**',
                 fingerprint: true
